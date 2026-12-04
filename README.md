@@ -5,7 +5,8 @@ A lightweight standalone Java tool that attaches to a running **Sword Art Offlin
 ## Features
 - **Cursor-Centered Zoom (`+` / `-` & Scroll Wheel):** Press `+` / `-` (or scroll your mouse wheel when no text box is focused) to zoom in and out (`4°–50°` FOV, `1.25x` per step) anchored on where your mouse cursor is on the canvas.
 - **Pixel-Art Grid (`Grid: OFF / ON`):** Adds a toggle button below the top-right hint (`Tab: tools +/-: zoom`) that projects a pixel-art grid directly onto the 3D easel canvas (with brighter lines every 8 pixels).
-- **Translucent Image Overlay:** Paste pixel JSON from the [SAO TrashWiki Painting Converter](https://sao.trashwiki.com/painting/) to project a semi-transparent reference image onto the canvas while you paint.
+- **Translucent Image Overlay:** Paste pixel JSON from the [SAO TrashWiki Painting Converter](https://sao.trashwiki.com/painting/) to project a GPU-accelerated semi-transparent reference image onto the canvas (smooth even at 128×128).
+- **Minecraft Process Picker:** Pick which running Minecraft/Java instance to attach to from the dropdown (with **Refresh**), or let it auto-select on launch.
 - **Auto-Uninject & Hot Reload:** Closing the **PaintingZoom** window automatically removes the transformer and restores the original SAO classes in-game. You can also rebuild and click **Inject / Reload** without restarting Minecraft.
 
 ---
@@ -19,9 +20,10 @@ A lightweight standalone Java tool that attaches to a running **Sword Art Offlin
 ## How to Use
 
 ### Windows
-1. Launch **Sword Art Offline** (Minecraft).
-2. Double-click **`PaintingZoom.jar`** or **`Inject-PaintingZoom.bat`**.
-3. The **PaintingZoom** window opens and automatically attaches to Minecraft (`Status: Injected & Active`).
+1. If you downloaded a `.zip`, **extract the entire ZIP folder** first (do not run directly inside the ZIP preview).
+2. Launch **Sword Art Offline** (Minecraft).
+3. Double-click **`PaintingZoom.jar`** or **`Inject-PaintingZoom.bat`**.
+4. The **PaintingZoom** window opens, detects your Minecraft process (or lets you pick it from the dropdown), and attaches (`Status: Injected & Active`).
 4. Open any **Painting Easel** in-game:
    - Hover over the canvas and press **`+` / `-`** or use the **mouse scroll wheel** to zoom toward your cursor.
    - Click **`Grid: OFF`** at the top right to toggle the pixel-art grid.

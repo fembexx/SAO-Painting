@@ -1,5 +1,6 @@
 package paintzoom;
 
+import java.io.InputStream;
 import java.lang.classfile.ClassElement;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassHierarchyResolver;
@@ -22,15 +23,21 @@ import java.lang.constant.ClassDesc;
 import java.lang.constant.MethodTypeDesc;
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.instrument.Instrumentation;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.ProtectionDomain;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
+import java.util.jar.JarOutputStream;
 
 import static java.lang.constant.ConstantDescs.CD_boolean;
 import static java.lang.constant.ConstantDescs.CD_double;
 import static java.lang.constant.ConstantDescs.CD_float;
 import static java.lang.constant.ConstantDescs.CD_int;
 import static java.lang.constant.ConstantDescs.CD_long;
+import static java.lang.constant.ConstantDescs.CD_Object;
 import static java.lang.constant.ConstantDescs.CD_String;
 import static java.lang.constant.ConstantDescs.CD_void;
 
@@ -43,6 +50,7 @@ public final class PaintZoomCore {
     public static final String SCREEN_INTERNAL = "com/cxrpss/saomod/q/vcztypmjilijrnwo";
 
     private static final ClassDesc CD_HOOK = ClassDesc.of("paintzoom.PaintZoomHook");
+    private static final ClassDesc CD_OVERLAY = ClassDesc.of("paintzoom.PaintZoomOverlay");
     private static final ClassDesc CD_CAMERA = ClassDesc.ofInternalName(CAMERA_INTERNAL);
     private static final ClassDesc CD_CANVAS_POS = ClassDesc.ofInternalName(CAMERA_INTERNAL + "$odybabcrevyrvbud");
     private static final ClassDesc CD_SCREEN_PROJ = ClassDesc.ofInternalName(CAMERA_INTERNAL + "$buqoqnuqgwanejqn");
@@ -51,6 +59,15 @@ public final class PaintZoomCore {
     private static final ClassDesc CD_TEXTBOX = ClassDesc.ofInternalName("com/cxrpss/saomod/q/qaxsjypcprzjptam");
     private static final ClassDesc CD_DOC = ClassDesc.ofInternalName("com/cxrpss/saomod/q/kvxiaaqnsakcxrkx");
     private static final ClassDesc CD_GUI = ClassDesc.ofInternalName("net/minecraft/client/gui/GuiGraphicsExtractor");
+    private static final ClassDesc CD_NATIVE_IMAGE = ClassDesc.ofInternalName("com/mojang/blaze3d/platform/NativeImage");
+    private static final ClassDesc CD_DYN_TEX = ClassDesc.ofInternalName("net/minecraft/client/renderer/texture/DynamicTexture");
+    private static final ClassDesc CD_ABS_TEX = ClassDesc.ofInternalName("net/minecraft/client/renderer/texture/AbstractTexture");
+    private static final ClassDesc CD_TEX_MGR = ClassDesc.ofInternalName("net/minecraft/client/renderer/texture/TextureManager");
+    private static final ClassDesc CD_MC = ClassDesc.ofInternalName("net/minecraft/client/Minecraft");
+    private static final ClassDesc CD_ID = ClassDesc.ofInternalName("net/minecraft/resources/Identifier");
+    private static final ClassDesc CD_PIPELINES = ClassDesc.ofInternalName("net/minecraft/client/renderer/RenderPipelines");
+    private static final ClassDesc CD_PIPELINE = ClassDesc.ofInternalName("com/mojang/blaze3d/pipeline/RenderPipeline");
+    private static final ClassDesc CD_SUPPLIER = ClassDesc.of("java.util.function.Supplier");
     private static final ClassDesc CD_RUNNABLE = ClassDesc.of("java.lang.Runnable");
     private static final ClassDesc CD_MATH = ClassDesc.of("java.lang.Math");
 
@@ -59,6 +76,7 @@ public final class PaintZoomCore {
     public PaintZoomCore() {}
 
     public void install(Instrumentation inst) throws Exception {
+        ensureOverlayBootstrapped(inst);
         ClassFileTransformer t = new ClassFileTransformer() {
             @Override
             public byte[] transform(
@@ -102,7 +120,30 @@ public final class PaintZoomCore {
             inst.retransformClasses(targets);
         }
         PaintZoomHook.reset();
+        PaintZoomOverlay.clearCache();
         System.out.println("[PaintingZoom] Core uninstalled (restored " + targets.length + " classes).");
+    }
+
+    private static void ensureOverlayBootstrapped(Instrumentation inst) throws Exception {
+        try {
+            Class.forName("paintzoom.PaintZoomOverlay", false, null);
+            return;
+        } catch (ClassNotFoundException ignored) {
+        }
+        try (InputStream is = PaintZoomCore.class.getResourceAsStream("/paintzoom/PaintZoomOverlay.class")) {
+            if (is == null) {
+                return;
+            }
+            byte[] bytes = is.readAllBytes();
+            Path tmp = Files.createTempFile("paintzoom-overlay-cls-", ".jar");
+            tmp.toFile().deleteOnExit();
+            try (JarOutputStream jos = new JarOutputStream(Files.newOutputStream(tmp))) {
+                jos.putNextEntry(new JarEntry("paintzoom/PaintZoomOverlay.class"));
+                jos.write(bytes);
+                jos.closeEntry();
+            }
+            inst.appendToBootstrapClassLoaderSearch(new JarFile(tmp.toFile()));
+        }
     }
 
     private static Class<?>[] findLoadedTargetClasses(Instrumentation inst) {
@@ -370,6 +411,7 @@ public final class PaintZoomCore {
         int iSlot = code.allocateLocal(TypeKind.INT);
         int posSlot = code.allocateLocal(TypeKind.INT);
         int colorSlot = code.allocateLocal(TypeKind.INT);
+        int cellPySlot = code.allocateLocal(TypeKind.DOUBLE);
 
         Label ret = code.newLabel();
         code.invokestatic(CD_HOOK, "isGridEnabled", MethodTypeDesc.of(CD_boolean));
@@ -452,6 +494,14 @@ public final class PaintZoomCore {
         code.ddiv();
         code.dstore(cellPxSlot);
 
+        code.dload(y1Slot);
+        code.dload(y0Slot);
+        code.dsub();
+        code.iload(hSlot);
+        code.i2d();
+        code.ddiv();
+        code.dstore(cellPySlot);
+
         Label step2 = code.newLabel();
         Label step4 = code.newLabel();
         Label step8 = code.newLabel();
@@ -529,15 +579,10 @@ public final class PaintZoomCore {
         code.if_icmpgt(vEnd);
 
         code.dload(x0Slot);
-        code.dload(x1Slot);
-        code.dload(x0Slot);
-        code.dsub();
+        code.dload(cellPxSlot);
         code.iload(iSlot);
         code.i2d();
         code.dmul();
-        code.iload(wSlot);
-        code.i2d();
-        code.ddiv();
         code.dadd();
         code.invokestatic(CD_MATH, "round", MethodTypeDesc.of(CD_long, CD_double));
         code.l2i();
@@ -592,15 +637,10 @@ public final class PaintZoomCore {
         code.if_icmpgt(hEnd);
 
         code.dload(y0Slot);
-        code.dload(y1Slot);
-        code.dload(y0Slot);
-        code.dsub();
+        code.dload(cellPySlot);
         code.iload(iSlot);
         code.i2d();
         code.dmul();
-        code.iload(hSlot);
-        code.i2d();
-        code.ddiv();
         code.dadd();
         code.invokestatic(CD_MATH, "round", MethodTypeDesc.of(CD_long, CD_double));
         code.l2i();
@@ -648,26 +688,154 @@ public final class PaintZoomCore {
     }
 
     private static void emitDrawOverlay(CodeBuilder code) {
+        int owSlot = code.allocateLocal(TypeKind.INT);
+        int ohSlot = code.allocateLocal(TypeKind.INT);
+        int verSlot = code.allocateLocal(TypeKind.INT);
+        int pxSlot = code.allocateLocal(TypeKind.REFERENCE);
+        int texSlot = code.allocateLocal(TypeKind.REFERENCE);
+        int imgSlot = code.allocateLocal(TypeKind.REFERENCE);
+        int idSlot = code.allocateLocal(TypeKind.REFERENCE);
+        int ySlot = code.allocateLocal(TypeKind.INT);
+        int xSlot = code.allocateLocal(TypeKind.INT);
+        int rowOffSlot = code.allocateLocal(TypeKind.INT);
         int tlSlot = code.allocateLocal(TypeKind.REFERENCE);
         int brSlot = code.allocateLocal(TypeKind.REFERENCE);
         int x0Slot = code.allocateLocal(TypeKind.DOUBLE);
         int x1Slot = code.allocateLocal(TypeKind.DOUBLE);
         int y0Slot = code.allocateLocal(TypeKind.DOUBLE);
         int y1Slot = code.allocateLocal(TypeKind.DOUBLE);
-        int owSlot = code.allocateLocal(TypeKind.INT);
-        int ohSlot = code.allocateLocal(TypeKind.INT);
-        int ySlot = code.allocateLocal(TypeKind.INT);
-        int xSlot = code.allocateLocal(TypeKind.INT);
-        int py0Slot = code.allocateLocal(TypeKind.INT);
-        int py1Slot = code.allocateLocal(TypeKind.INT);
-        int px0Slot = code.allocateLocal(TypeKind.INT);
-        int px1Slot = code.allocateLocal(TypeKind.INT);
-        int colSlot = code.allocateLocal(TypeKind.INT);
+        int ix0Slot = code.allocateLocal(TypeKind.INT);
+        int iy0Slot = code.allocateLocal(TypeKind.INT);
+        int drawWSlot = code.allocateLocal(TypeKind.INT);
+        int drawHSlot = code.allocateLocal(TypeKind.INT);
 
         Label ret = code.newLabel();
-        code.invokestatic(CD_HOOK, "hasActiveOverlay", MethodTypeDesc.of(CD_boolean));
+        // Release cleared overlay texture on render thread if pending
+        int relSlot = code.allocateLocal(TypeKind.REFERENCE);
+        Label noRelease = code.newLabel();
+        code.invokestatic(CD_OVERLAY, "consumePendingReleaseId", MethodTypeDesc.of(CD_Object));
+        code.astore(relSlot);
+        code.aload(relSlot);
+        code.ifnull(noRelease);
+        code.invokestatic(CD_MC, "getInstance", MethodTypeDesc.of(CD_MC));
+        code.invokevirtual(CD_MC, "getTextureManager", MethodTypeDesc.of(CD_TEX_MGR));
+        code.aload(relSlot);
+        code.checkcast(CD_ID);
+        code.invokevirtual(CD_TEX_MGR, "release", MethodTypeDesc.of(CD_void, CD_ID));
+        code.labelBinding(noRelease);
+
+        code.invokestatic(CD_OVERLAY, "isActive", MethodTypeDesc.of(CD_boolean));
         code.ifeq(ret);
 
+        code.invokestatic(CD_OVERLAY, "getWidth", MethodTypeDesc.of(CD_int));
+        code.istore(owSlot);
+        code.invokestatic(CD_OVERLAY, "getHeight", MethodTypeDesc.of(CD_int));
+        code.istore(ohSlot);
+        code.iload(owSlot);
+        code.ifle(ret);
+        code.iload(ohSlot);
+        code.ifle(ret);
+
+        // Check if texture upload is needed
+        code.invokestatic(CD_OVERLAY, "getPixelVersion", MethodTypeDesc.of(CD_int));
+        code.istore(verSlot);
+
+        Label needUpload = code.newLabel();
+        Label textureReady = code.newLabel();
+
+        code.iload(verSlot);
+        code.invokestatic(CD_OVERLAY, "getUploadedVersion", MethodTypeDesc.of(CD_int));
+        code.if_icmpne(needUpload);
+        code.invokestatic(CD_OVERLAY, "getTextureId", MethodTypeDesc.of(CD_Object));
+        code.ifnonnull(textureReady);
+
+        code.labelBinding(needUpload);
+        code.invokestatic(CD_OVERLAY, "getPixels", MethodTypeDesc.of(CD_int.arrayType()));
+        code.astore(pxSlot);
+        code.aload(pxSlot);
+        code.ifnull(ret);
+
+        // DynamicTexture tex = new DynamicTexture(PaintZoomOverlay.labelSupplier(), ow, oh, false);
+        code.new_(CD_DYN_TEX);
+        code.dup();
+        code.invokestatic(CD_OVERLAY, "labelSupplier", MethodTypeDesc.of(CD_SUPPLIER));
+        code.iload(owSlot);
+        code.iload(ohSlot);
+        code.iconst_0();
+        code.invokespecial(CD_DYN_TEX, "<init>", MethodTypeDesc.of(CD_void, CD_SUPPLIER, CD_int, CD_int, CD_boolean));
+        code.astore(texSlot);
+
+        // NativeImage img = tex.getPixels();
+        code.aload(texSlot);
+        code.invokevirtual(CD_DYN_TEX, "getPixels", MethodTypeDesc.of(CD_NATIVE_IMAGE));
+        code.astore(imgSlot);
+
+        // Fill NativeImage pixels
+        code.iconst_0();
+        code.istore(ySlot);
+        Label yLoop = code.newLabel();
+        Label yEnd = code.newLabel();
+        code.labelBinding(yLoop);
+        code.iload(ySlot);
+        code.iload(ohSlot);
+        code.if_icmpge(yEnd);
+
+        code.iload(ySlot);
+        code.iload(owSlot);
+        code.imul();
+        code.istore(rowOffSlot);
+
+        code.iconst_0();
+        code.istore(xSlot);
+        Label xLoop = code.newLabel();
+        Label xEnd = code.newLabel();
+        code.labelBinding(xLoop);
+        code.iload(xSlot);
+        code.iload(owSlot);
+        code.if_icmpge(xEnd);
+
+        code.aload(imgSlot);
+        code.iload(xSlot);
+        code.iload(ySlot);
+        code.aload(pxSlot);
+        code.iload(rowOffSlot);
+        code.iload(xSlot);
+        code.iadd();
+        code.iaload();
+        code.invokevirtual(CD_NATIVE_IMAGE, "setPixel", MethodTypeDesc.of(CD_void, CD_int, CD_int, CD_int));
+
+        code.iinc(xSlot, 1);
+        code.goto_(xLoop);
+        code.labelBinding(xEnd);
+
+        code.iinc(ySlot, 1);
+        code.goto_(yLoop);
+        code.labelBinding(yEnd);
+
+        // tex.upload();
+        code.aload(texSlot);
+        code.invokevirtual(CD_DYN_TEX, "upload", MethodTypeDesc.of(CD_void));
+
+        // id = Identifier.fromNamespaceAndPath("minecraft", "paintzoom_overlay");
+        code.ldc("minecraft");
+        code.ldc("paintzoom_overlay");
+        code.invokestatic(CD_ID, "fromNamespaceAndPath", MethodTypeDesc.of(CD_ID, CD_String, CD_String));
+        code.astore(idSlot);
+
+        // Minecraft.getInstance().getTextureManager().register(id, tex);
+        code.invokestatic(CD_MC, "getInstance", MethodTypeDesc.of(CD_MC));
+        code.invokevirtual(CD_MC, "getTextureManager", MethodTypeDesc.of(CD_TEX_MGR));
+        code.aload(idSlot);
+        code.aload(texSlot);
+        code.invokevirtual(CD_TEX_MGR, "register", MethodTypeDesc.of(CD_void, CD_ID, CD_ABS_TEX));
+
+        // PaintZoomOverlay.markUploaded(ver, id);
+        code.iload(verSlot);
+        code.aload(idSlot);
+        code.invokestatic(CD_OVERLAY, "markUploaded", MethodTypeDesc.of(CD_void, CD_int, CD_Object));
+
+        code.labelBinding(textureReady);
+        // Project (0f, 0f) and (32f, 32f)
         code.fconst_0();
         code.fconst_0();
         code.aload(0);
@@ -720,171 +888,55 @@ public final class PaintZoomCore {
         code.invokestatic(CD_MATH, "max", MethodTypeDesc.of(CD_double, CD_double, CD_double));
         code.dstore(y1Slot);
 
-        code.invokestatic(CD_HOOK, "getOverlayWidth", MethodTypeDesc.of(CD_int));
-        code.istore(owSlot);
-        code.invokestatic(CD_HOOK, "getOverlayHeight", MethodTypeDesc.of(CD_int));
-        code.istore(ohSlot);
-        code.iload(owSlot);
-        code.ifle(ret);
-        code.iload(ohSlot);
-        code.ifle(ret);
-
-        code.iconst_0();
-        code.istore(ySlot);
-        Label yLoop = code.newLabel();
-        Label yEnd = code.newLabel();
-        Label yNext = code.newLabel();
-        code.labelBinding(yLoop);
-        code.iload(ySlot);
-        code.iload(ohSlot);
-        code.if_icmpge(yEnd);
-
-        // py0 = floor(y0 + (y1 - y0) * y / oh)
-        code.dload(y0Slot);
-        code.dload(y1Slot);
-        code.dload(y0Slot);
-        code.dsub();
-        code.iload(ySlot);
-        code.i2d();
-        code.dmul();
-        code.iload(ohSlot);
-        code.i2d();
-        code.ddiv();
-        code.dadd();
-        code.invokestatic(CD_MATH, "floor", MethodTypeDesc.of(CD_double, CD_double));
-        code.d2i();
-        code.istore(py0Slot);
-
-        // py1 = ceil(y0 + (y1 - y0) * (y + 1) / oh)
-        code.dload(y0Slot);
-        code.dload(y1Slot);
-        code.dload(y0Slot);
-        code.dsub();
-        code.iload(ySlot);
-        code.iconst_1();
-        code.iadd();
-        code.i2d();
-        code.dmul();
-        code.iload(ohSlot);
-        code.i2d();
-        code.ddiv();
-        code.dadd();
-        code.invokestatic(CD_MATH, "ceil", MethodTypeDesc.of(CD_double, CD_double));
-        code.d2i();
-        code.istore(py1Slot);
-
-        code.iload(py1Slot);
-        code.ifle(yNext);
-        code.iload(py0Slot);
-        code.aload(0);
-        code.getfield(CD_SCREEN, "height", CD_int);
-        code.if_icmpge(yNext);
-
-        code.iconst_0();
-        code.iload(py0Slot);
-        code.invokestatic(CD_MATH, "max", MethodTypeDesc.of(CD_int, CD_int, CD_int));
-        code.istore(py0Slot);
-
-        code.aload(0);
-        code.getfield(CD_SCREEN, "height", CD_int);
-        code.iload(py1Slot);
-        code.invokestatic(CD_MATH, "min", MethodTypeDesc.of(CD_int, CD_int, CD_int));
-        code.istore(py1Slot);
-
-        code.iload(py1Slot);
-        code.iload(py0Slot);
-        code.if_icmple(yNext);
-
-        code.iconst_0();
-        code.istore(xSlot);
-        Label xLoop = code.newLabel();
-        Label xEnd = code.newLabel();
-        Label xNext = code.newLabel();
-        code.labelBinding(xLoop);
-        code.iload(xSlot);
-        code.iload(owSlot);
-        code.if_icmpge(xEnd);
-
-        // px0 = floor(x0 + (x1 - x0) * x / ow)
         code.dload(x0Slot);
+        code.invokestatic(CD_MATH, "round", MethodTypeDesc.of(CD_long, CD_double));
+        code.l2i();
+        code.istore(ix0Slot);
+
+        code.dload(y0Slot);
+        code.invokestatic(CD_MATH, "round", MethodTypeDesc.of(CD_long, CD_double));
+        code.l2i();
+        code.istore(iy0Slot);
+
         code.dload(x1Slot);
-        code.dload(x0Slot);
-        code.dsub();
-        code.iload(xSlot);
-        code.i2d();
-        code.dmul();
-        code.iload(owSlot);
-        code.i2d();
-        code.ddiv();
-        code.dadd();
-        code.invokestatic(CD_MATH, "floor", MethodTypeDesc.of(CD_double, CD_double));
-        code.d2i();
-        code.istore(px0Slot);
+        code.invokestatic(CD_MATH, "round", MethodTypeDesc.of(CD_long, CD_double));
+        code.l2i();
+        code.iload(ix0Slot);
+        code.isub();
+        code.istore(drawWSlot);
 
-        // px1 = ceil(x0 + (x1 - x0) * (x + 1) / ow)
-        code.dload(x0Slot);
-        code.dload(x1Slot);
-        code.dload(x0Slot);
-        code.dsub();
-        code.iload(xSlot);
-        code.iconst_1();
-        code.iadd();
-        code.i2d();
-        code.dmul();
-        code.iload(owSlot);
-        code.i2d();
-        code.ddiv();
-        code.dadd();
-        code.invokestatic(CD_MATH, "ceil", MethodTypeDesc.of(CD_double, CD_double));
-        code.d2i();
-        code.istore(px1Slot);
+        code.dload(y1Slot);
+        code.invokestatic(CD_MATH, "round", MethodTypeDesc.of(CD_long, CD_double));
+        code.l2i();
+        code.iload(iy0Slot);
+        code.isub();
+        code.istore(drawHSlot);
 
-        code.iload(px1Slot);
-        code.ifle(xNext);
-        code.iload(px0Slot);
-        code.aload(0);
-        code.getfield(CD_SCREEN, "width", CD_int);
-        code.if_icmpge(xNext);
+        code.iload(drawWSlot);
+        code.ifle(ret);
+        code.iload(drawHSlot);
+        code.ifle(ret);
 
-        code.iconst_0();
-        code.iload(px0Slot);
-        code.invokestatic(CD_MATH, "max", MethodTypeDesc.of(CD_int, CD_int, CD_int));
-        code.istore(px0Slot);
-
-        code.aload(0);
-        code.getfield(CD_SCREEN, "width", CD_int);
-        code.iload(px1Slot);
-        code.invokestatic(CD_MATH, "min", MethodTypeDesc.of(CD_int, CD_int, CD_int));
-        code.istore(px1Slot);
-
-        code.iload(px1Slot);
-        code.iload(px0Slot);
-        code.if_icmple(xNext);
-
-        code.iload(xSlot);
-        code.iload(ySlot);
-        code.invokestatic(CD_HOOK, "getOverlayColor", MethodTypeDesc.of(CD_int, CD_int, CD_int));
-        code.istore(colSlot);
-        code.iload(colSlot);
-        code.ifeq(xNext);
-
+        // gui.blit(RenderPipelines.GUI_TEXTURED, (Identifier) PaintZoomOverlay.getTextureId(),
+        //          ix0, iy0, 0f, 0f, drawW, drawH, ow, oh, ow, oh, PaintZoomOverlay.getTintArgb());
         code.aload(1);
-        code.iload(px0Slot);
-        code.iload(py0Slot);
-        code.iload(px1Slot);
-        code.iload(py1Slot);
-        code.iload(colSlot);
-        code.invokevirtual(CD_GUI, "fill", MethodTypeDesc.of(CD_void, CD_int, CD_int, CD_int, CD_int, CD_int));
-
-        code.labelBinding(xNext);
-        code.iinc(xSlot, 1);
-        code.goto_(xLoop);
-        code.labelBinding(xEnd);
-
-        code.labelBinding(yNext);
-        code.iinc(ySlot, 1);
-        code.goto_(yLoop);
-        code.labelBinding(yEnd);
+        code.getstatic(CD_PIPELINES, "GUI_TEXTURED", CD_PIPELINE);
+        code.invokestatic(CD_OVERLAY, "getTextureId", MethodTypeDesc.of(CD_Object));
+        code.checkcast(CD_ID);
+        code.iload(ix0Slot);
+        code.iload(iy0Slot);
+        code.fconst_0();
+        code.fconst_0();
+        code.iload(drawWSlot);
+        code.iload(drawHSlot);
+        code.iload(owSlot);
+        code.iload(ohSlot);
+        code.iload(owSlot);
+        code.iload(ohSlot);
+        code.invokestatic(CD_OVERLAY, "getTintArgb", MethodTypeDesc.of(CD_int));
+        code.invokevirtual(CD_GUI, "blit", MethodTypeDesc.of(
+                CD_void, CD_PIPELINE, CD_ID, CD_int, CD_int, CD_float, CD_float,
+                CD_int, CD_int, CD_int, CD_int, CD_int, CD_int, CD_int));
 
         code.labelBinding(ret);
     }

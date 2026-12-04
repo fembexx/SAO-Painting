@@ -6,8 +6,10 @@ import com.sun.tools.attach.VirtualMachineDescriptor;
 import javax.swing.BorderFactory;
 import javax.swing.Box;
 import javax.swing.BoxLayout;
+import javax.swing.DefaultComboBoxModel;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
+import javax.swing.JComboBox;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
@@ -32,14 +34,20 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public final class Main {
 
     private static final Path OVERLAY_FILE = Path.of(System.getProperty("java.io.tmpdir"), "paintzoom-overlay.json");
+    private static final Path OVERLAY_TMP_FILE = Path.of(System.getProperty("java.io.tmpdir"), "paintzoom-overlay.json.tmp");
+    private static final Path CONFIG_FILE = Path.of(System.getProperty("java.io.tmpdir"), "paintzoom-overlay-cfg.txt");
+    private static final Path CONFIG_TMP_FILE = Path.of(System.getProperty("java.io.tmpdir"), "paintzoom-overlay-cfg.txt.tmp");
     private static final Pattern INT_W = Pattern.compile("\"w\"\\s*:\\s*(\\d+)");
     private static final Pattern INT_H = Pattern.compile("\"h\"\\s*:\\s*(\\d+)");
     private static final Pattern PIXELS_ARR = Pattern.compile("\"pixels\"\\s*:\\s*\\[");
@@ -47,9 +55,30 @@ public final class Main {
     private static volatile String activePid = null;
     private static volatile String activeTempJarPath = null;
     private static volatile boolean busy = false;
-    private static volatile String loadedOverlayJson = null;
+    private static volatile boolean hasOverlay = false;
+    private static volatile boolean cfgDirty = false;
+    private static volatile boolean cfgEnabled = true;
+    private static volatile int cfgOpacity = 45;
+    private static volatile boolean cfgWriterRunning = false;
 
     private Main() {}
+
+    public static final class ProcessEntry {
+        public final String pid;
+        public final String label;
+        public final boolean isMinecraft;
+
+        public ProcessEntry(String pid, String label, boolean isMinecraft) {
+            this.pid = pid;
+            this.label = label;
+            this.isMinecraft = isMinecraft;
+        }
+
+        @Override
+        public String toString() {
+            return label;
+        }
+    }
 
     public static void main(String[] args) throws Exception {
         if (args.length > 0 && "--cli".equals(args[0])) {
@@ -130,24 +159,35 @@ public final class Main {
                 BorderFactory.createLineBorder(new Color(45, 55, 78)),
                 BorderFactory.createEmptyBorder(10, 12, 10, 12)));
 
-        JLabel statusLabel = new JLabel("Status: Searching for Minecraft...");
+        JLabel statusLabel = new JLabel("Status: Ready");
         statusLabel.setFont(new Font("Segoe UI", Font.BOLD, 13));
         statusLabel.setForeground(warnColor);
 
-        JLabel pidLabel = new JLabel("Target PID: —");
-        pidLabel.setFont(new Font("Segoe UI", Font.PLAIN, 12));
-        pidLabel.setForeground(muted);
+        JPanel procRow = new JPanel(new BorderLayout(6, 0));
+        procRow.setBackground(card);
+        procRow.setAlignmentX(0f);
 
-        JLabel infoLabel = new JLabel("<html><body style='width:340px;color:#96A2B9;margin-top:4px'>"
+        DefaultComboBoxModel<ProcessEntry> procModel = new DefaultComboBoxModel<>();
+        JComboBox<ProcessEntry> procCombo = new JComboBox<>(procModel);
+        procCombo.setFont(new Font("Segoe UI", Font.PLAIN, 12));
+        procCombo.setPreferredSize(new Dimension(280, 26));
+
+        JButton refreshBtn = styleButton(new JButton("Refresh"), neutral, text);
+        refreshBtn.setBorder(BorderFactory.createEmptyBorder(5, 10, 5, 10));
+
+        procRow.add(procCombo, BorderLayout.CENTER);
+        procRow.add(refreshBtn, BorderLayout.EAST);
+
+        JLabel infoLabel = new JLabel("<html><body style='width:360px;color:#96A2B9;margin-top:4px'>"
                 + "• <b>+ / -</b> or <b>Scroll Wheel</b>: zoom toward mouse cursor<br>"
                 + "• <b>Grid: OFF/ON</b> button: pixel-art grid overlay"
                 + "</body></html>");
         infoLabel.setFont(new Font("Segoe UI", Font.PLAIN, 12));
 
         statusCard.add(statusLabel);
-        statusCard.add(Box.createVerticalStrut(3));
-        statusCard.add(pidLabel);
-        statusCard.add(Box.createVerticalStrut(4));
+        statusCard.add(Box.createVerticalStrut(6));
+        statusCard.add(procRow);
+        statusCard.add(Box.createVerticalStrut(6));
         statusCard.add(infoLabel);
 
         JPanel overlayCard = new JPanel();
@@ -225,52 +265,80 @@ public final class Main {
         root.add(buttons, BorderLayout.SOUTH);
 
         frame.setContentPane(root);
-        frame.setPreferredSize(new Dimension(440, 355));
+        frame.setPreferredSize(new Dimension(460, 385));
         frame.pack();
         frame.setLocationRelativeTo(null);
 
-        Runnable syncOverlayFile = () -> {
-            String raw = loadedOverlayJson;
-            if (raw == null) {
+        Runnable syncConfigFile = () -> {
+            if (!hasOverlay) {
                 return;
             }
-            writeOverlayFile(raw, showOverlayCheck.isSelected(), opacitySlider.getValue());
+            scheduleConfigWrite(showOverlayCheck.isSelected(), opacitySlider.getValue());
         };
 
+        Runnable refreshProcesses = () -> new Thread(() -> {
+            List<ProcessEntry> entries = listCandidateProcesses();
+            SwingUtilities.invokeLater(() -> updateProcessCombo(procCombo, procModel, entries, pidOverride));
+        }, "PaintZoom-Refresh").start();
+
+        refreshBtn.addActionListener(e -> refreshProcesses.run());
+
         pasteBtn.addActionListener(e -> {
-            try {
-                Object clip = Toolkit.getDefaultToolkit().getSystemClipboard().getData(DataFlavor.stringFlavor);
-                String textJson = clip != null ? clip.toString().trim() : "";
-                Matcher mw = INT_W.matcher(textJson);
-                Matcher mh = INT_H.matcher(textJson);
-                Matcher mp = PIXELS_ARR.matcher(textJson);
-                if (!mw.find() || !mh.find() || !mp.find()) {
-                    overlayLabel.setText("Overlay: Invalid clipboard JSON");
-                    overlayLabel.setForeground(danger);
-                    return;
+            pasteBtn.setEnabled(false);
+            overlayLabel.setText("Overlay: Reading clipboard...");
+            overlayLabel.setForeground(warnColor);
+            boolean enabledNow = showOverlayCheck.isSelected();
+            int opacityNow = opacitySlider.getValue();
+
+            new Thread(() -> {
+                try {
+                    Object clip = Toolkit.getDefaultToolkit().getSystemClipboard().getData(DataFlavor.stringFlavor);
+                    String textJson = clip != null ? clip.toString().trim() : "";
+                    Matcher mw = INT_W.matcher(textJson);
+                    Matcher mh = INT_H.matcher(textJson);
+                    Matcher mp = PIXELS_ARR.matcher(textJson);
+                    if (!mw.find() || !mh.find() || !mp.find()) {
+                        SwingUtilities.invokeLater(() -> {
+                            overlayLabel.setText("Overlay: Invalid clipboard JSON");
+                            overlayLabel.setForeground(danger);
+                            pasteBtn.setEnabled(true);
+                        });
+                        return;
+                    }
+                    String dimW = mw.group(1);
+                    String dimH = mh.group(1);
+                    writeFileAtomic(OVERLAY_TMP_FILE, OVERLAY_FILE, textJson);
+                    hasOverlay = true;
+                    scheduleConfigWrite(true, opacityNow);
+                    SwingUtilities.invokeLater(() -> {
+                        if (!enabledNow) {
+                            showOverlayCheck.setSelected(true);
+                        }
+                        overlayLabel.setText("Overlay: " + dimW + " x " + dimH + " loaded");
+                        overlayLabel.setForeground(okColor);
+                        pasteBtn.setEnabled(true);
+                    });
+                } catch (Exception ex) {
+                    SwingUtilities.invokeLater(() -> {
+                        overlayLabel.setText("Overlay: Clipboard read failed");
+                        overlayLabel.setForeground(danger);
+                        pasteBtn.setEnabled(true);
+                    });
                 }
-                loadedOverlayJson = textJson;
-                showOverlayCheck.setSelected(true);
-                syncOverlayFile.run();
-                overlayLabel.setText("Overlay: " + mw.group(1) + " x " + mh.group(1) + " loaded");
-                overlayLabel.setForeground(okColor);
-            } catch (Exception ex) {
-                overlayLabel.setText("Overlay: Clipboard read failed");
-                overlayLabel.setForeground(danger);
-            }
+            }, "PaintZoom-Paste").start();
         });
 
         clearBtn.addActionListener(e -> {
-            loadedOverlayJson = null;
-            deleteOverlayFile();
+            hasOverlay = false;
+            deleteOverlayFiles();
             overlayLabel.setText("Overlay: None loaded");
             overlayLabel.setForeground(muted);
         });
 
-        showOverlayCheck.addActionListener(e -> syncOverlayFile.run());
+        showOverlayCheck.addActionListener(e -> syncConfigFile.run());
         opacitySlider.addChangeListener(e -> {
             opacityValLabel.setText("Opacity: " + opacitySlider.getValue() + "%");
-            syncOverlayFile.run();
+            syncConfigFile.run();
         });
 
         Runnable doInject = () -> {
@@ -283,23 +351,51 @@ public final class Main {
 
             new Thread(() -> {
                 try {
-                    String pid = (pidOverride != null && !pidOverride.isBlank()) ? pidOverride : findMinecraftPid();
-                    if (pid == null) {
+                    Object selected = procCombo.getSelectedItem();
+                    String targetPid = (selected instanceof ProcessEntry pe && !pe.pid.isEmpty()) ? pe.pid : null;
+                    if (targetPid == null) {
+                        List<ProcessEntry> entries = listCandidateProcesses();
                         SwingUtilities.invokeLater(() -> {
-                            statusLabel.setText("Status: Minecraft process not found");
+                            procModel.removeAllElements();
+                            if (entries.isEmpty()) {
+                                procModel.addElement(new ProcessEntry("", "No Java processes found", false));
+                            } else {
+                                for (ProcessEntry pe : entries) {
+                                    procModel.addElement(pe);
+                                }
+                            }
+                        });
+                        for (ProcessEntry pe : entries) {
+                            if (pe.isMinecraft || (pidOverride != null && pidOverride.equals(pe.pid))) {
+                                targetPid = pe.pid;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (targetPid == null || targetPid.isEmpty()) {
+                        SwingUtilities.invokeLater(() -> {
+                            statusLabel.setText("Status: Pick a Minecraft process & click Inject");
                             statusLabel.setForeground(danger);
-                            pidLabel.setText("Target PID: — (start game, then click Inject)");
                             injectBtn.setEnabled(true);
                             uninjectBtn.setEnabled(activePid != null);
                             busy = false;
                         });
                         return;
                     }
-                    injectInto(pid);
+
+                    if (activePid != null && !activePid.equals(targetPid)) {
+                        try {
+                            uninjectActive();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+
+                    injectInto(targetPid);
+                    String finalPid = targetPid;
                     SwingUtilities.invokeLater(() -> {
-                        statusLabel.setText("Status: Injected & Active");
+                        statusLabel.setText("Status: Injected & Active (PID " + finalPid + ")");
                         statusLabel.setForeground(okColor);
-                        pidLabel.setText("Target PID: " + pid);
                         injectBtn.setEnabled(true);
                         uninjectBtn.setEnabled(true);
                         busy = false;
@@ -309,7 +405,6 @@ public final class Main {
                     SwingUtilities.invokeLater(() -> {
                         statusLabel.setText("Status: Error — " + t.getClass().getSimpleName());
                         statusLabel.setForeground(danger);
-                        pidLabel.setText(t.getMessage() != null ? t.getMessage() : "Check %TEMP%\\paintzoom-agent.log");
                         injectBtn.setEnabled(true);
                         uninjectBtn.setEnabled(activePid != null);
                         busy = false;
@@ -328,12 +423,12 @@ public final class Main {
 
             new Thread(() -> {
                 try {
-                    deleteOverlayFile();
+                    deleteOverlayFiles();
+                    hasOverlay = false;
                     uninjectActive();
                     SwingUtilities.invokeLater(() -> {
                         statusLabel.setText("Status: Uninjected (vanilla restored)");
                         statusLabel.setForeground(muted);
-                        pidLabel.setText("Target PID: —");
                         injectBtn.setEnabled(true);
                         uninjectBtn.setEnabled(false);
                         busy = false;
@@ -359,7 +454,7 @@ public final class Main {
             public void windowClosing(WindowEvent e) {
                 injectBtn.setEnabled(false);
                 uninjectBtn.setEnabled(false);
-                deleteOverlayFile();
+                deleteOverlayFiles();
                 if (activePid != null) {
                     statusLabel.setText("Status: Uninjecting before exit...");
                     statusLabel.setForeground(warnColor);
@@ -367,7 +462,6 @@ public final class Main {
                         try {
                             uninjectActive();
                         } catch (Throwable ignored) {
-                            // Game may already be closed
                         }
                         SwingUtilities.invokeLater(() -> {
                             frame.dispose();
@@ -382,24 +476,100 @@ public final class Main {
         });
 
         frame.setVisible(true);
-        doInject.run();
+        statusLabel.setText("Status: Searching for Minecraft...");
+        statusLabel.setForeground(warnColor);
+        injectBtn.setEnabled(false);
+        new Thread(() -> {
+            List<ProcessEntry> entries = listCandidateProcesses();
+            SwingUtilities.invokeLater(() -> {
+                updateProcessCombo(procCombo, procModel, entries, pidOverride);
+                injectBtn.setEnabled(true);
+                doInject.run();
+            });
+        }, "PaintZoom-Init").start();
     }
 
-    private static void writeOverlayFile(String rawJson, boolean enabled, int opacity) {
-        try {
-            String trimmed = rawJson.trim();
-            if (!trimmed.startsWith("{")) {
-                return;
+    private static void updateProcessCombo(
+            JComboBox<ProcessEntry> procCombo,
+            DefaultComboBoxModel<ProcessEntry> procModel,
+            List<ProcessEntry> entries,
+            String pidOverride) {
+        Object prev = procCombo.getSelectedItem();
+        String prevPid = prev instanceof ProcessEntry pe ? pe.pid : pidOverride;
+        procModel.removeAllElements();
+        if (entries.isEmpty()) {
+            procModel.addElement(new ProcessEntry("", "No Java processes found (start Minecraft, then Refresh)", false));
+        } else {
+            int selectIdx = 0;
+            for (int i = 0; i < entries.size(); i++) {
+                ProcessEntry pe = entries.get(i);
+                procModel.addElement(pe);
+                if (prevPid != null && prevPid.equals(pe.pid)) {
+                    selectIdx = i;
+                }
             }
-            String patched = "{\"enabled\":" + enabled + ",\"opacity\":" + opacity + "," + trimmed.substring(1);
-            Files.writeString(OVERLAY_FILE, patched, StandardCharsets.UTF_8);
+            procCombo.setSelectedIndex(selectIdx);
+        }
+    }
+
+    private static synchronized void scheduleConfigWrite(boolean enabled, int opacity) {
+        cfgEnabled = enabled;
+        cfgOpacity = opacity;
+        cfgDirty = true;
+        if (cfgWriterRunning) {
+            return;
+        }
+        cfgWriterRunning = true;
+        Thread t = new Thread(() -> {
+            while (true) {
+                boolean e;
+                int o;
+                synchronized (Main.class) {
+                    if (!cfgDirty) {
+                        cfgWriterRunning = false;
+                        return;
+                    }
+                    cfgDirty = false;
+                    e = cfgEnabled;
+                    o = cfgOpacity;
+                }
+                writeConfigFile(e, o);
+                try {
+                    Thread.sleep(40L);
+                } catch (InterruptedException ignored) {
+                    synchronized (Main.class) {
+                        cfgWriterRunning = false;
+                    }
+                    return;
+                }
+            }
+        }, "PaintZoom-ConfigWriter");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static void writeFileAtomic(Path tmpFile, Path targetFile, String content) {
+        try {
+            Files.writeString(tmpFile, content, StandardCharsets.UTF_8);
+            try {
+                Files.move(tmpFile, targetFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (Exception atomicFallback) {
+                Files.move(tmpFile, targetFile, StandardCopyOption.REPLACE_EXISTING);
+            }
         } catch (Exception ignored) {
         }
     }
 
-    private static void deleteOverlayFile() {
+    private static void writeConfigFile(boolean enabled, int opacity) {
+        writeFileAtomic(CONFIG_TMP_FILE, CONFIG_FILE, "enabled=" + enabled + "\nopacity=" + opacity + "\n");
+    }
+
+    private static void deleteOverlayFiles() {
         try {
+            Files.deleteIfExists(OVERLAY_TMP_FILE);
             Files.deleteIfExists(OVERLAY_FILE);
+            Files.deleteIfExists(CONFIG_TMP_FILE);
+            Files.deleteIfExists(CONFIG_FILE);
         } catch (Exception ignored) {
         }
     }
@@ -452,68 +622,151 @@ public final class Main {
         }
     }
 
-    private static String findMinecraftPid() {
+    private static List<ProcessEntry> listCandidateProcesses() {
         String selfPid = String.valueOf(ProcessHandle.current().pid());
-        List<VirtualMachineDescriptor> vms = VirtualMachine.list();
-        for (VirtualMachineDescriptor desc : vms) {
-            if (selfPid.equals(desc.id())) {
+        Map<String, String> byPid = new LinkedHashMap<>();
+
+        for (VirtualMachineDescriptor desc : VirtualMachine.list()) {
+            if (!selfPid.equals(desc.id())) {
+                byPid.putIfAbsent(desc.id(), desc.displayName() != null ? desc.displayName() : "");
+            }
+        }
+
+        ProcessHandle.allProcesses().forEach(ph -> {
+            String pid = String.valueOf(ph.pid());
+            if (selfPid.equals(pid)) {
+                return;
+            }
+            ph.info().commandLine().ifPresent(cmd -> {
+                String lower = cmd.toLowerCase();
+                if (lower.contains("java")) {
+                    String prev = byPid.get(pid);
+                    if (prev == null || prev.length() < cmd.length()) {
+                        byPid.put(pid, cmd);
+                    }
+                }
+            });
+        });
+
+        String os = System.getProperty("os.name", "").toLowerCase();
+        if (os.contains("win")) {
+            collectWindowsJavaProcesses(selfPid, byPid);
+        } else {
+            collectUnixJavaProcesses(selfPid, byPid);
+        }
+
+        List<ProcessEntry> mcList = new ArrayList<>();
+        List<ProcessEntry> otherList = new ArrayList<>();
+        for (Map.Entry<String, String> e : byPid.entrySet()) {
+            String pid = e.getKey();
+            String cmd = e.getValue();
+            if (cmd.contains("PaintingZoom") || cmd.contains("StrataClient") || cmd.contains("KeyAuthManager")) {
                 continue;
             }
-            if (isMinecraftCommandLine(desc.displayName())) {
-                return desc.id();
+            boolean isMc = isMinecraftCommandLine(cmd);
+            String label = formatProcessLabel(pid, cmd, isMc);
+            ProcessEntry entry = new ProcessEntry(pid, label, isMc);
+            if (isMc) {
+                mcList.add(entry);
+            } else {
+                otherList.add(entry);
             }
         }
 
-        String fromProcessHandle = ProcessHandle.allProcesses()
-                .filter(ph -> !selfPid.equals(String.valueOf(ph.pid())))
-                .filter(ph -> ph.info().commandLine().map(Main::isMinecraftCommandLine).orElse(false))
-                .map(ph -> String.valueOf(ph.pid()))
-                .findFirst()
-                .orElse(null);
-        if (fromProcessHandle != null) {
-            return fromProcessHandle;
-        }
-
-        return findMinecraftPidViaWmi(selfPid);
+        List<ProcessEntry> all = new ArrayList<>(mcList.size() + otherList.size());
+        all.addAll(mcList);
+        all.addAll(otherList);
+        return all;
     }
 
-    private static String findMinecraftPidViaWmi(String selfPid) {
-        String os = System.getProperty("os.name", "").toLowerCase();
-        if (!os.contains("win")) {
-            return null;
+    private static String formatProcessLabel(String pid, String cmd, boolean isMc) {
+        if (isMc) {
+            String user = extractFlag(cmd, "--username");
+            String ver = extractFlag(cmd, "--fml.mcVersion");
+            if (ver == null) ver = extractFlag(cmd, "--version");
+            StringBuilder sb = new StringBuilder("PID ").append(pid).append(" — Minecraft");
+            if (ver != null) sb.append(' ').append(ver);
+            if (user != null) sb.append(" (").append(user).append(')');
+            return sb.toString();
         }
+        String shortCmd = cmd.trim();
+        if (shortCmd.length() > 55) {
+            shortCmd = shortCmd.substring(0, 52) + "...";
+        }
+        return "PID " + pid + (shortCmd.isEmpty() ? "" : " — " + shortCmd);
+    }
+
+    private static String extractFlag(String cmd, String flag) {
+        int idx = cmd.indexOf(flag + " ");
+        if (idx < 0) return null;
+        int start = idx + flag.length() + 1;
+        while (start < cmd.length() && cmd.charAt(start) == ' ') start++;
+        if (start >= cmd.length()) return null;
+        int end = cmd.indexOf(' ', start);
+        if (end < 0) end = cmd.length();
+        String val = cmd.substring(start, end).trim();
+        return val.isEmpty() ? null : val;
+    }
+
+    private static void collectWindowsJavaProcesses(String selfPid, Map<String, String> byPid) {
         try {
             String psScript = "Get-CimInstance Win32_Process -Filter \"Name='java.exe' OR Name='javaw.exe'\" "
                     + "| ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine)\" }";
             String encoded = Base64.getEncoder().encodeToString(psScript.getBytes(StandardCharsets.UTF_16LE));
-            Process p = new ProcessBuilder(
-                    "powershell.exe",
-                    "-NoProfile",
-                    "-EncodedCommand",
-                    encoded)
+            Process p = new ProcessBuilder("powershell.exe", "-NoProfile", "-EncodedCommand", encoded)
                     .redirectErrorStream(true)
                     .start();
             try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = br.readLine()) != null) {
                     int sep = line.indexOf('|');
-                    if (sep <= 0) {
-                        continue;
-                    }
+                    if (sep <= 0) continue;
                     String pid = line.substring(0, sep).trim();
-                    if (selfPid.equals(pid)) {
-                        continue;
-                    }
+                    if (selfPid.equals(pid)) continue;
                     String cmd = line.substring(sep + 1);
-                    if (isMinecraftCommandLine(cmd)) {
-                        return pid;
+                    String prev = byPid.get(pid);
+                    if (prev == null || prev.length() < cmd.length()) {
+                        byPid.put(pid, cmd);
                     }
                 }
             } finally {
                 p.waitFor();
             }
         } catch (Exception ignored) {
-            // Fall through if PowerShell/WMI is unavailable
+        }
+    }
+
+    private static void collectUnixJavaProcesses(String selfPid, Map<String, String> byPid) {
+        try {
+            Process p = new ProcessBuilder("ps", "-eo", "pid=,args=")
+                    .redirectErrorStream(true)
+                    .start();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    String trimmed = line.trim();
+                    int sp = trimmed.indexOf(' ');
+                    if (sp <= 0) continue;
+                    String pid = trimmed.substring(0, sp).trim();
+                    String cmd = trimmed.substring(sp + 1).trim();
+                    if (selfPid.equals(pid) || !cmd.toLowerCase().contains("java")) continue;
+                    String prev = byPid.get(pid);
+                    if (prev == null || prev.length() < cmd.length()) {
+                        byPid.put(pid, cmd);
+                    }
+                }
+            } finally {
+                p.waitFor();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static String findMinecraftPid() {
+        for (ProcessEntry pe : listCandidateProcesses()) {
+            if (pe.isMinecraft) {
+                return pe.pid;
+            }
         }
         return null;
     }

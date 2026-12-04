@@ -99,21 +99,24 @@ public final class PaintZoomAgent {
     }
 
     private static File createBootstrapHookJar() throws Exception {
-        byte[] hookBytes;
-        try (InputStream is = PaintZoomAgent.class.getResourceAsStream("/paintzoom/PaintZoomHook.class")) {
-            if (is == null) {
-                throw new IllegalStateException("Missing /paintzoom/PaintZoomHook.class resource");
-            }
-            hookBytes = is.readAllBytes();
-        }
         Path tempHookJar = Files.createTempFile("paintzoom-hook-", ".jar");
         tempHookJar.toFile().deleteOnExit();
         try (JarOutputStream jos = new JarOutputStream(Files.newOutputStream(tempHookJar))) {
-            jos.putNextEntry(new JarEntry("paintzoom/PaintZoomHook.class"));
-            jos.write(hookBytes);
-            jos.closeEntry();
+            writeResourceToJar(jos, "paintzoom/PaintZoomHook.class");
+            writeResourceToJar(jos, "paintzoom/PaintZoomOverlay.class");
         }
         return tempHookJar.toFile();
+    }
+
+    private static void writeResourceToJar(JarOutputStream jos, String entryPath) throws Exception {
+        try (InputStream is = PaintZoomAgent.class.getResourceAsStream("/" + entryPath)) {
+            if (is == null) {
+                throw new IllegalStateException("Missing /" + entryPath + " resource");
+            }
+            jos.putNextEntry(new JarEntry(entryPath));
+            jos.write(is.readAllBytes());
+            jos.closeEntry();
+        }
     }
 
     private static final class ChildFirstLoader extends URLClassLoader {
