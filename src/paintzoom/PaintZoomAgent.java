@@ -15,9 +15,9 @@ import java.util.jar.JarOutputStream;
 
 /**
  * Thin, stable Java agent shim.
- * Loads PaintZoomHook into the bootstrap classloader once, and loads PaintZoomCore in a
- * child-first URLClassLoader so rebuilt JARs can be hot-reloaded or cleanly uninjected
- * without restarting Minecraft.
+ * Loads Hook, Overlay, and Pan into the bootstrap classloader once, and loads
+ * PaintZoomCore plus PaintZoomMapper in a child-first URLClassLoader so a rebuilt JAR
+ * can be hot-reloaded or cleanly uninjected without restarting Minecraft.
  */
 public final class PaintZoomAgent {
 
@@ -136,7 +136,8 @@ public final class PaintZoomAgent {
                     }
                     return loaded;
                 }
-                if (name.startsWith("paintzoom.PaintZoomCore")) {
+                if (name.startsWith("paintzoom.PaintZoomCore")
+                        || name.startsWith("paintzoom.PaintZoomMapper")) {
                     try {
                         Class<?> c = findClass(name);
                         if (resolve) {

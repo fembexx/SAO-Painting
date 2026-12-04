@@ -1,7 +1,6 @@
 package paintzoom;
 
 import java.io.InputStream;
-import java.lang.classfile.ClassElement;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassHierarchyResolver;
 import java.lang.classfile.ClassModel;
@@ -120,7 +119,6 @@ public final class PaintZoomCore {
         if (targets.length > 0) {
             inst.retransformClasses(targets);
         }
-        PaintZoomHook.reset();
         PaintZoomPan.reset();
         PaintZoomOverlay.clearCache();
         System.out.println("[PaintingZoom] Core uninstalled (restored " + targets.length + " classes).");
@@ -377,25 +375,8 @@ public final class PaintZoomCore {
                             cb.iconst_1();
                             cb.if_icmpne(notRight);
 
-                            cb.fconst_0();
-                            cb.fconst_0();
-                            cb.aload(0);
-                            cb.getfield(m.cdScreen, "width", CD_int);
-                            cb.aload(0);
-                            cb.getfield(m.cdScreen, "height", CD_int);
-                            cb.invokestatic(m.cdCamera, m.camProjectMethod,
-                                    MethodTypeDesc.of(m.cdScreenProj, CD_float, CD_float, CD_int, CD_int));
-                            cb.astore(tlSlot);
-
-                            cb.ldc(32.0f);
-                            cb.ldc(32.0f);
-                            cb.aload(0);
-                            cb.getfield(m.cdScreen, "width", CD_int);
-                            cb.aload(0);
-                            cb.getfield(m.cdScreen, "height", CD_int);
-                            cb.invokestatic(m.cdCamera, m.camProjectMethod,
-                                    MethodTypeDesc.of(m.cdScreenProj, CD_float, CD_float, CD_int, CD_int));
-                            cb.astore(brSlot);
+                            emitProject(cb, m, 0f, 0f, tlSlot);
+                            emitProject(cb, m, 32f, 32f, brSlot);
 
                             cb.aload(tlSlot);
                             cb.ifnull(skipPan);
@@ -622,57 +603,16 @@ public final class PaintZoomCore {
         code.aload(docSlot);
         code.ifnull(ret);
 
-        code.fconst_0();
-        code.fconst_0();
-        code.aload(0);
-        code.getfield(m.cdScreen, "width", CD_int);
-        code.aload(0);
-        code.getfield(m.cdScreen, "height", CD_int);
-        code.invokestatic(m.cdCamera, m.camProjectMethod,
-                MethodTypeDesc.of(m.cdScreenProj, CD_float, CD_float, CD_int, CD_int));
-        code.astore(tlSlot);
+        emitProject(code, m, 0f, 0f, tlSlot);
         code.aload(tlSlot);
         code.ifnull(ret);
 
-        code.ldc(32.0f);
-        code.ldc(32.0f);
-        code.aload(0);
-        code.getfield(m.cdScreen, "width", CD_int);
-        code.aload(0);
-        code.getfield(m.cdScreen, "height", CD_int);
-        code.invokestatic(m.cdCamera, m.camProjectMethod,
-                MethodTypeDesc.of(m.cdScreenProj, CD_float, CD_float, CD_int, CD_int));
-        code.astore(brSlot);
+        emitProject(code, m, 32f, 32f, brSlot);
         code.aload(brSlot);
         code.ifnull(ret);
 
-        code.aload(tlSlot);
-        code.invokevirtual(m.cdScreenProj, "x", MethodTypeDesc.of(CD_double));
-        code.aload(brSlot);
-        code.invokevirtual(m.cdScreenProj, "x", MethodTypeDesc.of(CD_double));
-        code.invokestatic(CD_MATH, "min", MethodTypeDesc.of(CD_double, CD_double, CD_double));
-        code.dstore(x0Slot);
-
-        code.aload(tlSlot);
-        code.invokevirtual(m.cdScreenProj, "x", MethodTypeDesc.of(CD_double));
-        code.aload(brSlot);
-        code.invokevirtual(m.cdScreenProj, "x", MethodTypeDesc.of(CD_double));
-        code.invokestatic(CD_MATH, "max", MethodTypeDesc.of(CD_double, CD_double, CD_double));
-        code.dstore(x1Slot);
-
-        code.aload(tlSlot);
-        code.invokevirtual(m.cdScreenProj, "y", MethodTypeDesc.of(CD_double));
-        code.aload(brSlot);
-        code.invokevirtual(m.cdScreenProj, "y", MethodTypeDesc.of(CD_double));
-        code.invokestatic(CD_MATH, "min", MethodTypeDesc.of(CD_double, CD_double, CD_double));
-        code.dstore(y0Slot);
-
-        code.aload(tlSlot);
-        code.invokevirtual(m.cdScreenProj, "y", MethodTypeDesc.of(CD_double));
-        code.aload(brSlot);
-        code.invokevirtual(m.cdScreenProj, "y", MethodTypeDesc.of(CD_double));
-        code.invokestatic(CD_MATH, "max", MethodTypeDesc.of(CD_double, CD_double, CD_double));
-        code.dstore(y1Slot);
+        emitAxisBounds(code, m, tlSlot, brSlot, "x", x0Slot, x1Slot);
+        emitAxisBounds(code, m, tlSlot, brSlot, "y", y0Slot, y1Slot);
 
         code.aload(docSlot);
         code.invokevirtual(m.cdDoc, "width", MethodTypeDesc.of(CD_int));
@@ -794,18 +734,7 @@ public final class PaintZoomCore {
         code.getfield(m.cdScreen, "width", CD_int);
         code.if_icmpge(vNext);
 
-        Label vMajor = code.newLabel();
-        Label vColorDone = code.newLabel();
-        code.iload(iSlot);
-        code.bipush(8);
-        code.irem();
-        code.ifeq(vMajor);
-        code.ldc(0x2CFFFFFF);
-        code.goto_(vColorDone);
-        code.labelBinding(vMajor);
-        code.ldc(0x55FFFFFF);
-        code.labelBinding(vColorDone);
-        code.istore(colorSlot);
+        emitGridLineColor(code, iSlot, colorSlot);
 
         code.aload(1);
         code.iload(posSlot);
@@ -852,18 +781,7 @@ public final class PaintZoomCore {
         code.getfield(m.cdScreen, "height", CD_int);
         code.if_icmpge(hNext);
 
-        Label hMajor = code.newLabel();
-        Label hColorDone = code.newLabel();
-        code.iload(iSlot);
-        code.bipush(8);
-        code.irem();
-        code.ifeq(hMajor);
-        code.ldc(0x2CFFFFFF);
-        code.goto_(hColorDone);
-        code.labelBinding(hMajor);
-        code.ldc(0x55FFFFFF);
-        code.labelBinding(hColorDone);
-        code.istore(colorSlot);
+        emitGridLineColor(code, iSlot, colorSlot);
 
         code.aload(1);
         code.iload(cx0Slot);
@@ -1035,57 +953,16 @@ public final class PaintZoomCore {
 
         code.labelBinding(textureReady);
         // Project (0f, 0f) and (32f, 32f)
-        code.fconst_0();
-        code.fconst_0();
-        code.aload(0);
-        code.getfield(m.cdScreen, "width", CD_int);
-        code.aload(0);
-        code.getfield(m.cdScreen, "height", CD_int);
-        code.invokestatic(m.cdCamera, m.camProjectMethod,
-                MethodTypeDesc.of(m.cdScreenProj, CD_float, CD_float, CD_int, CD_int));
-        code.astore(tlSlot);
+        emitProject(code, m, 0f, 0f, tlSlot);
         code.aload(tlSlot);
         code.ifnull(ret);
 
-        code.ldc(32.0f);
-        code.ldc(32.0f);
-        code.aload(0);
-        code.getfield(m.cdScreen, "width", CD_int);
-        code.aload(0);
-        code.getfield(m.cdScreen, "height", CD_int);
-        code.invokestatic(m.cdCamera, m.camProjectMethod,
-                MethodTypeDesc.of(m.cdScreenProj, CD_float, CD_float, CD_int, CD_int));
-        code.astore(brSlot);
+        emitProject(code, m, 32f, 32f, brSlot);
         code.aload(brSlot);
         code.ifnull(ret);
 
-        code.aload(tlSlot);
-        code.invokevirtual(m.cdScreenProj, "x", MethodTypeDesc.of(CD_double));
-        code.aload(brSlot);
-        code.invokevirtual(m.cdScreenProj, "x", MethodTypeDesc.of(CD_double));
-        code.invokestatic(CD_MATH, "min", MethodTypeDesc.of(CD_double, CD_double, CD_double));
-        code.dstore(x0Slot);
-
-        code.aload(tlSlot);
-        code.invokevirtual(m.cdScreenProj, "x", MethodTypeDesc.of(CD_double));
-        code.aload(brSlot);
-        code.invokevirtual(m.cdScreenProj, "x", MethodTypeDesc.of(CD_double));
-        code.invokestatic(CD_MATH, "max", MethodTypeDesc.of(CD_double, CD_double, CD_double));
-        code.dstore(x1Slot);
-
-        code.aload(tlSlot);
-        code.invokevirtual(m.cdScreenProj, "y", MethodTypeDesc.of(CD_double));
-        code.aload(brSlot);
-        code.invokevirtual(m.cdScreenProj, "y", MethodTypeDesc.of(CD_double));
-        code.invokestatic(CD_MATH, "min", MethodTypeDesc.of(CD_double, CD_double, CD_double));
-        code.dstore(y0Slot);
-
-        code.aload(tlSlot);
-        code.invokevirtual(m.cdScreenProj, "y", MethodTypeDesc.of(CD_double));
-        code.aload(brSlot);
-        code.invokevirtual(m.cdScreenProj, "y", MethodTypeDesc.of(CD_double));
-        code.invokestatic(CD_MATH, "max", MethodTypeDesc.of(CD_double, CD_double, CD_double));
-        code.dstore(y1Slot);
+        emitAxisBounds(code, m, tlSlot, brSlot, "x", x0Slot, x1Slot);
+        emitAxisBounds(code, m, tlSlot, brSlot, "y", y0Slot, y1Slot);
 
         code.dload(x0Slot);
         code.invokestatic(CD_MATH, "round", MethodTypeDesc.of(CD_long, CD_double));
@@ -1138,5 +1015,65 @@ public final class PaintZoomCore {
                 CD_int, CD_int, CD_int, CD_int, CD_int, CD_int, CD_int));
 
         code.labelBinding(ret);
+    }
+
+    private static void emitProject(CodeBuilder code, PaintZoomMapper.Mappings m, float canvasX, float canvasY, int destSlot) {
+        if (canvasX == 0f) {
+            code.fconst_0();
+        } else {
+            code.ldc(canvasX);
+        }
+        if (canvasY == 0f) {
+            code.fconst_0();
+        } else {
+            code.ldc(canvasY);
+        }
+        code.aload(0);
+        code.getfield(m.cdScreen, "width", CD_int);
+        code.aload(0);
+        code.getfield(m.cdScreen, "height", CD_int);
+        code.invokestatic(m.cdCamera, m.camProjectMethod,
+                MethodTypeDesc.of(m.cdScreenProj, CD_float, CD_float, CD_int, CD_int));
+        code.astore(destSlot);
+    }
+
+    private static void emitAxisBounds(
+            CodeBuilder code,
+            PaintZoomMapper.Mappings m,
+            int tlSlot,
+            int brSlot,
+            String axis,
+            int minSlot,
+            int maxSlot) {
+        MethodTypeDesc component = MethodTypeDesc.of(CD_double);
+        MethodTypeDesc minMax = MethodTypeDesc.of(CD_double, CD_double, CD_double);
+        code.aload(tlSlot);
+        code.invokevirtual(m.cdScreenProj, axis, component);
+        code.aload(brSlot);
+        code.invokevirtual(m.cdScreenProj, axis, component);
+        code.invokestatic(CD_MATH, "min", minMax);
+        code.dstore(minSlot);
+
+        code.aload(tlSlot);
+        code.invokevirtual(m.cdScreenProj, axis, component);
+        code.aload(brSlot);
+        code.invokevirtual(m.cdScreenProj, axis, component);
+        code.invokestatic(CD_MATH, "max", minMax);
+        code.dstore(maxSlot);
+    }
+
+    private static void emitGridLineColor(CodeBuilder code, int indexSlot, int colorSlot) {
+        Label major = code.newLabel();
+        Label done = code.newLabel();
+        code.iload(indexSlot);
+        code.bipush(8);
+        code.irem();
+        code.ifeq(major);
+        code.ldc(0x2CFFFFFF);
+        code.goto_(done);
+        code.labelBinding(major);
+        code.ldc(0x55FFFFFF);
+        code.labelBinding(done);
+        code.istore(colorSlot);
     }
 }

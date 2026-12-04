@@ -55,6 +55,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.IntFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -72,6 +73,12 @@ public final class Main {
     private static final Pattern JSON_NAME = Pattern.compile("\"name\"\\s*:\\s*\"([^\"]*)\"");
     private static final Pattern JSON_RECIPE = Pattern.compile("\"recipe\"\\s*:\\s*\"([^\"]*)\"");
 
+    private static final Font FONT_TITLE = new Font("Segoe UI", Font.BOLD, 18);
+    private static final Font FONT_STATUS = new Font("Segoe UI", Font.BOLD, 13);
+    private static final Font FONT_UI = new Font("Segoe UI", Font.PLAIN, 12);
+    private static final Font FONT_UI_BOLD = new Font("Segoe UI", Font.BOLD, 12);
+    private static final Font FONT_HINT = new Font("Segoe UI", Font.PLAIN, 11);
+
     private static volatile String activePid = null;
     private static volatile String activeTempJarPath = null;
     private static volatile boolean busy = false;
@@ -88,6 +95,18 @@ public final class Main {
         -4670528, -14181729, -7974730, -12164165,
         -7905987, -11503044, -4374207, -14474452
     };
+    private static final int[] SAO_DYE_R = new int[16];
+    private static final int[] SAO_DYE_G = new int[16];
+    private static final int[] SAO_DYE_B = new int[16];
+    private static final int[][] MIX_RATIOS = { { 1, 1 }, { 2, 1 }, { 1, 2 }, { 3, 1 }, { 1, 3 } };
+    static {
+        for (int i = 0; i < SAO_DYE_ARGB.length; i++) {
+            int c = SAO_DYE_ARGB[i];
+            SAO_DYE_R[i] = (c >>> 16) & 0xFF;
+            SAO_DYE_G[i] = (c >>> 8) & 0xFF;
+            SAO_DYE_B[i] = c & 0xFF;
+        }
+    }
     private static final String[] SAO_DYE_NAMES = {
         "White", "Orange", "Magenta", "Light Blue",
         "Yellow", "Lime", "Pink", "Gray",
@@ -100,14 +119,14 @@ public final class Main {
     public static final class ColorEntry {
         public final int rgb;
         public final String displayLabel;
-        public final List<String> memberHexes;
+        public final String hex;
         public final int count;
         public boolean selected;
 
-        public ColorEntry(int rgb, String displayLabel, List<String> memberHexes, int count, boolean selected) {
+        public ColorEntry(int rgb, String displayLabel, String hex, int count, boolean selected) {
             this.rgb = rgb;
             this.displayLabel = displayLabel;
-            this.memberHexes = memberHexes;
+            this.hex = hex;
             this.count = count;
             this.selected = selected;
         }
@@ -187,11 +206,11 @@ public final class Main {
         header.setBackground(bg);
 
         JLabel titleLabel = new JLabel("PaintingZoom");
-        titleLabel.setFont(new Font("Segoe UI", Font.BOLD, 18));
+        titleLabel.setFont(FONT_TITLE);
         titleLabel.setForeground(text);
 
         JLabel subtitleLabel = new JLabel("Auto-uninjects when this window closes");
-        subtitleLabel.setFont(new Font("Segoe UI", Font.PLAIN, 12));
+        subtitleLabel.setFont(FONT_UI);
         subtitleLabel.setForeground(muted);
 
         header.add(titleLabel);
@@ -210,7 +229,7 @@ public final class Main {
                 BorderFactory.createEmptyBorder(10, 12, 10, 12)));
 
         JLabel statusLabel = new JLabel("Status: Ready");
-        statusLabel.setFont(new Font("Segoe UI", Font.BOLD, 13));
+        statusLabel.setFont(FONT_STATUS);
         statusLabel.setForeground(warnColor);
 
         JPanel procRow = new JPanel(new BorderLayout(6, 0));
@@ -219,7 +238,7 @@ public final class Main {
 
         DefaultComboBoxModel<ProcessEntry> procModel = new DefaultComboBoxModel<>();
         JComboBox<ProcessEntry> procCombo = new JComboBox<>(procModel);
-        procCombo.setFont(new Font("Segoe UI", Font.PLAIN, 12));
+        procCombo.setFont(FONT_UI);
         procCombo.setPreferredSize(new Dimension(280, 26));
 
         JButton refreshBtn = styleButton(new JButton("Refresh"), neutral, text);
@@ -233,7 +252,7 @@ public final class Main {
                 + "• <b>Right-Click + Drag</b>: pan around canvas (tap to sample color)<br>"
                 + "• <b>Grid: OFF/ON</b> button: pixel-art grid overlay"
                 + "</body></html>");
-        infoLabel.setFont(new Font("Segoe UI", Font.PLAIN, 12));
+        infoLabel.setFont(FONT_UI);
 
         statusCard.add(statusLabel);
         statusCard.add(Box.createVerticalStrut(6));
@@ -256,7 +275,7 @@ public final class Main {
         overlayTop.setAlignmentX(0f);
 
         JLabel overlayLabel = new JLabel("Overlay: None loaded");
-        overlayLabel.setFont(new Font("Segoe UI", Font.BOLD, 12));
+        overlayLabel.setFont(FONT_UI_BOLD);
         overlayLabel.setForeground(muted);
 
         JPanel overlayBtns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
@@ -279,13 +298,13 @@ public final class Main {
         showOverlayCheck.setBackground(card);
         showOverlayCheck.setForeground(text);
         showOverlayCheck.setFocusPainted(false);
-        showOverlayCheck.setFont(new Font("Segoe UI", Font.PLAIN, 12));
+        showOverlayCheck.setFont(FONT_UI);
 
         JPanel opacityRow = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
         opacityRow.setBackground(card);
         JLabel opacityValLabel = new JLabel("Opacity: 45%");
         opacityValLabel.setForeground(muted);
-        opacityValLabel.setFont(new Font("Segoe UI", Font.PLAIN, 12));
+        opacityValLabel.setFont(FONT_UI);
         JSlider opacitySlider = new JSlider(10, 90, 45);
         opacitySlider.setBackground(card);
         opacitySlider.setPreferredSize(new Dimension(120, 20));
@@ -301,7 +320,7 @@ public final class Main {
 
         JLabel colorStatsLabel = new JLabel("Colors: None");
         colorStatsLabel.setForeground(text);
-        colorStatsLabel.setFont(new Font("Segoe UI", Font.BOLD, 12));
+        colorStatsLabel.setFont(FONT_UI_BOLD);
 
         colorHeaderRow.add(colorStatsLabel, BorderLayout.WEST);
 
@@ -311,7 +330,7 @@ public final class Main {
 
         JLabel colorHintLabel = new JLabel("Checkbox: toggle  •  Click color: solo");
         colorHintLabel.setForeground(muted);
-        colorHintLabel.setFont(new Font("Segoe UI", Font.PLAIN, 11));
+        colorHintLabel.setFont(FONT_HINT);
 
         JPanel colorActionBtns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
         colorActionBtns.setBackground(card);
@@ -408,7 +427,7 @@ public final class Main {
             if (!hasOverlay) {
                 return;
             }
-            String filterSpec = buildFilterSpec(colorModel);
+            String filterSpec = buildFilterSpec(colorModel.size(), colorModel::getElementAt);
             scheduleConfigWrite(showOverlayCheck.isSelected(), opacitySlider.getValue(), filterSpec);
         };
 
@@ -512,7 +531,7 @@ public final class Main {
                     Map<Integer, Integer> rawCounts = countRawColors(textJson, mp.end());
                     Map<Integer, String[]> paletteMeta = parsePaletteMeta(textJson);
                     List<ColorEntry> extracted = buildPaletteEntries(rawCounts, paletteMeta);
-                    String initialFilter = buildFilterSpecFromList(extracted);
+                    String initialFilter = buildFilterSpec(extracted.size(), extracted::get);
 
                     writeFileAtomic(OVERLAY_TMP_FILE, OVERLAY_FILE, textJson);
                     hasOverlay = true;
@@ -786,23 +805,13 @@ public final class Main {
                 "enabled=" + enabled + "\nopacity=" + opacity + "\nfilter=" + filter + "\n");
     }
 
-    private static String buildFilterSpec(DefaultListModel<ColorEntry> model) {
-        int total = model.size();
-        List<ColorEntry> list = new ArrayList<>(total);
-        for (int i = 0; i < total; i++) {
-            list.add(model.getElementAt(i));
-        }
-        return buildFilterSpecFromList(list);
-    }
-
-    private static String buildFilterSpecFromList(List<ColorEntry> entries) {
-        int total = entries.size();
+    private static String buildFilterSpec(int total, IntFunction<ColorEntry> at) {
         if (total == 0) {
             return "all";
         }
         int selCount = 0;
-        for (ColorEntry ce : entries) {
-            if (ce.selected) {
+        for (int i = 0; i < total; i++) {
+            if (at.apply(i).selected) {
                 selCount++;
             }
         }
@@ -813,16 +822,15 @@ public final class Main {
             return "all";
         }
         StringBuilder sb = new StringBuilder();
-        for (ColorEntry ce : entries) {
+        for (int i = 0; i < total; i++) {
+            ColorEntry ce = at.apply(i);
             if (!ce.selected) {
                 continue;
             }
-            for (String hex : ce.memberHexes) {
-                if (sb.length() > 0) {
-                    sb.append(',');
-                }
-                sb.append(hex);
+            if (sb.length() > 0) {
+                sb.append(',');
             }
+            sb.append(ce.hex);
         }
         return sb.length() == 0 ? "none" : sb.toString();
     }
@@ -934,7 +942,7 @@ public final class Main {
                 recipe = fallback[1];
             }
             String label = name + " (" + recipe + ")  (" + count + " px)";
-            list.add(new ColorEntry(rgb, label, List.of(hex6), count, false));
+            list.add(new ColorEntry(rgb, label, hex6, count, false));
         }
         list.sort((a, b) -> {
             int cmp = Integer.compare(b.count, a.count);
@@ -951,12 +959,8 @@ public final class Main {
         String bestRecipe = null;
         String pureMatchName = null;
 
-        for (int i = 0; i < SAO_DYE_ARGB.length; i++) {
-            int c1 = SAO_DYE_ARGB[i];
-            int r2 = (c1 >>> 16) & 0xFF;
-            int g2 = (c1 >>> 8) & 0xFF;
-            int b2 = c1 & 0xFF;
-            long dist = redmeanDist(r1, g1, b1, r2, g2, b2);
+        for (int i = 0; i < SAO_DYE_NAMES.length; i++) {
+            long dist = redmeanDist(r1, g1, b1, SAO_DYE_R[i], SAO_DYE_G[i], SAO_DYE_B[i]);
             if (dist < bestDist) {
                 bestDist = dist;
                 bestRecipe = "1 " + SAO_DYE_NAMES[i];
@@ -964,18 +968,15 @@ public final class Main {
             }
         }
 
-        int[][] ratios = { { 1, 1 }, { 2, 1 }, { 1, 2 }, { 3, 1 }, { 1, 3 } };
-        for (int i = 0; i < SAO_DYE_ARGB.length; i++) {
-            int c1 = SAO_DYE_ARGB[i];
-            int ri = (c1 >>> 16) & 0xFF;
-            int gi = (c1 >>> 8) & 0xFF;
-            int bi = c1 & 0xFF;
-            for (int j = i + 1; j < SAO_DYE_ARGB.length; j++) {
-                int c2 = SAO_DYE_ARGB[j];
-                int rj = (c2 >>> 16) & 0xFF;
-                int gj = (c2 >>> 8) & 0xFF;
-                int bj = c2 & 0xFF;
-                for (int[] ratio : ratios) {
+        for (int i = 0; i < SAO_DYE_NAMES.length; i++) {
+            int ri = SAO_DYE_R[i];
+            int gi = SAO_DYE_G[i];
+            int bi = SAO_DYE_B[i];
+            for (int j = i + 1; j < SAO_DYE_NAMES.length; j++) {
+                int rj = SAO_DYE_R[j];
+                int gj = SAO_DYE_G[j];
+                int bj = SAO_DYE_B[j];
+                for (int[] ratio : MIX_RATIOS) {
                     int pa = ratio[0];
                     int pb = ratio[1];
                     int tot = pa + pb;
@@ -1020,23 +1021,11 @@ public final class Main {
         double l = (max + min) / 2.0;
         double d = max - min;
         if (d == 0.0) {
-            if (l < 0.14) return "Black";
-            if (l < 0.28) return "Charcoal";
-            if (l < 0.45) return "Dark Gray";
-            if (l < 0.65) return "Gray";
-            if (l < 0.82) return "Silver";
-            if (l < 0.94) return "Off-White";
-            return "White";
+            return neutralName(l);
         }
         double s = d / (1.0 - Math.abs(2.0 * l - 1.0));
         if (s < 0.11) {
-            if (l < 0.14) return "Black";
-            if (l < 0.28) return "Charcoal";
-            if (l < 0.45) return "Dark Gray";
-            if (l < 0.65) return "Gray";
-            if (l < 0.82) return "Silver";
-            if (l < 0.94) return "Off-White";
-            return "White";
+            return neutralName(l);
         }
         double hRaw;
         if (max == rn) {
@@ -1080,6 +1069,16 @@ public final class Main {
         return prefix + hueName;
     }
 
+    private static String neutralName(double l) {
+        if (l < 0.14) return "Black";
+        if (l < 0.28) return "Charcoal";
+        if (l < 0.45) return "Dark Gray";
+        if (l < 0.65) return "Gray";
+        if (l < 0.82) return "Silver";
+        if (l < 0.94) return "Off-White";
+        return "White";
+    }
+
     private static int parseHex6(String s, int offset) {
         int val = 0;
         for (int k = 0; k < 6; k++) {
@@ -1095,6 +1094,11 @@ public final class Main {
     private static final class ColorCellRenderer extends JPanel implements ListCellRenderer<ColorEntry> {
         private static final Font FONT_PLAIN = new Font("Consolas", Font.PLAIN, 12);
         private static final Font FONT_BOLD = new Font("Consolas", Font.BOLD, 12);
+        private static final BasicStroke CHECK_STROKE = new BasicStroke(2f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND);
+        private static final Color CHECK_MARK = new Color(12, 18, 28);
+        private static final Color BOX_EMPTY = new Color(75, 90, 120);
+        private static final Color SWATCH_EDGE = new Color(255, 255, 255, 80);
+        private static final Color FOCUS_EDGE = new Color(56, 189, 248, 45);
         private final Color bg;
         private final Color hoverBg;
         private final Color accent;
@@ -1111,11 +1115,6 @@ public final class Main {
             this.muted = muted;
             setOpaque(true);
             setFont(FONT_PLAIN);
-        }
-
-        @Override
-        public Dimension getPreferredSize() {
-            return new Dimension(480, 26);
         }
 
         @Override
@@ -1147,12 +1146,12 @@ public final class Main {
             if (item.selected) {
                 g2.setColor(accent);
                 g2.fillRoundRect(cbX, cbY, cbSize, cbSize, 4, 4);
-                g2.setColor(new Color(12, 18, 28));
-                g2.setStroke(new BasicStroke(2f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                g2.setColor(CHECK_MARK);
+                g2.setStroke(CHECK_STROKE);
                 g2.drawLine(cbX + 3, cbY + 7, cbX + 6, cbY + 10);
                 g2.drawLine(cbX + 6, cbY + 10, cbX + 11, cbY + 4);
             } else {
-                g2.setColor(new Color(75, 90, 120));
+                g2.setColor(BOX_EMPTY);
                 g2.drawRoundRect(cbX, cbY, cbSize - 1, cbSize - 1, 4, 4);
             }
 
@@ -1161,7 +1160,7 @@ public final class Main {
             int swY = Math.max(2, (h - swSize) / 2);
             g2.setColor(new Color(item.rgb));
             g2.fillRect(swX, swY, swSize, swSize);
-            g2.setColor(new Color(255, 255, 255, 80));
+            g2.setColor(SWATCH_EDGE);
             g2.drawRect(swX, swY, swSize - 1, swSize - 1);
 
             g2.setFont(item.selected ? FONT_BOLD : FONT_PLAIN);
@@ -1171,7 +1170,7 @@ public final class Main {
             g2.drawString(item.displayLabel, 54, textY);
 
             if (focusedRow) {
-                g2.setColor(new Color(56, 189, 248, 45));
+                g2.setColor(FOCUS_EDGE);
                 g2.drawRect(0, 0, getWidth() - 1, h - 1);
             }
         }
@@ -1193,7 +1192,7 @@ public final class Main {
         btn.setFocusPainted(false);
         btn.setBorderPainted(false);
         btn.setOpaque(true);
-        btn.setFont(new Font("Segoe UI", Font.BOLD, 12));
+        btn.setFont(FONT_UI_BOLD);
         btn.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
         btn.setBorder(BorderFactory.createEmptyBorder(7, 14, 7, 14));
         return btn;
@@ -1220,6 +1219,7 @@ public final class Main {
         String pid = activePid;
         String agentJar = activeTempJarPath;
         activePid = null;
+        activeTempJarPath = null;
         if (pid == null || agentJar == null) {
             return;
         }

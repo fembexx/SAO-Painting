@@ -32,6 +32,7 @@ public final class PaintZoomOverlay {
     private static volatile int uploadedVersion = -1;
     private static volatile Object textureId = null;
     private static volatile Object pendingReleaseId = null;
+    private static final Supplier<String> LABEL = () -> "paintzoom_overlay";
 
     private PaintZoomOverlay() {}
 
@@ -109,7 +110,7 @@ public final class PaintZoomOverlay {
     }
 
     public static Supplier<String> labelSupplier() {
-        return () -> "paintzoom_overlay";
+        return LABEL;
     }
 
     public static void clearCache() {

@@ -6,7 +6,6 @@ import java.io.InputStream;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassModel;
 import java.lang.classfile.CodeElement;
-import java.lang.classfile.CodeModel;
 import java.lang.classfile.MethodModel;
 import java.lang.classfile.Opcode;
 import java.lang.classfile.instruction.ConstantInstruction;
@@ -47,7 +46,6 @@ public final class PaintZoomMapper {
         public final ClassDesc cdCamera;
         public final ClassDesc cdCanvasPos;
         public final ClassDesc cdScreenProj;
-        public final ClassDesc cdPose;
         public final ClassDesc cdFrameSize;
         public final ClassDesc cdScreen;
         public final ClassDesc cdTextbox;
@@ -63,7 +61,6 @@ public final class PaintZoomMapper {
         public final String camComputePoseMethod;
         public final String camComputePoseDesc;
         public final String camUnprojectDesc;
-        public final String camProjectDesc;
         public final String camGetFrameSizeMethod;
 
         public final String frameWidthMethod;
@@ -89,7 +86,6 @@ public final class PaintZoomMapper {
                 ClassDesc cdCamera,
                 ClassDesc cdCanvasPos,
                 ClassDesc cdScreenProj,
-                ClassDesc cdPose,
                 ClassDesc cdFrameSize,
                 ClassDesc cdScreen,
                 ClassDesc cdTextbox,
@@ -104,7 +100,6 @@ public final class PaintZoomMapper {
                 String camComputePoseMethod,
                 String camComputePoseDesc,
                 String camUnprojectDesc,
-                String camProjectDesc,
                 String camGetFrameSizeMethod,
                 String frameWidthMethod,
                 String frameHeightMethod,
@@ -124,7 +119,6 @@ public final class PaintZoomMapper {
             this.cdCamera = cdCamera;
             this.cdCanvasPos = cdCanvasPos;
             this.cdScreenProj = cdScreenProj;
-            this.cdPose = cdPose;
             this.cdFrameSize = cdFrameSize;
             this.cdScreen = cdScreen;
             this.cdTextbox = cdTextbox;
@@ -139,7 +133,6 @@ public final class PaintZoomMapper {
             this.camComputePoseMethod = camComputePoseMethod;
             this.camComputePoseDesc = camComputePoseDesc;
             this.camUnprojectDesc = camUnprojectDesc;
-            this.camProjectDesc = camProjectDesc;
             this.camGetFrameSizeMethod = camGetFrameSizeMethod;
             this.frameWidthMethod = frameWidthMethod;
             this.frameHeightMethod = frameHeightMethod;
@@ -295,12 +288,10 @@ public final class PaintZoomMapper {
         String camZoomStepMethod = null;
         String camComputePoseMethod = null;
         String camComputePoseDesc = null;
-        ClassDesc cdPose = null;
         String camUnprojectMethod = null;
         String camUnprojectDesc = null;
         ClassDesc cdCanvasPos = null;
         String camProjectMethod = null;
-        String camProjectDesc = null;
         ClassDesc cdScreenProj = null;
 
         String camGetFrameSizeMethod = null;
@@ -347,14 +338,12 @@ public final class PaintZoomMapper {
             } else if (desc.startsWith("(F)" + innerPrefix)) {
                 camComputePoseMethod = mName;
                 camComputePoseDesc = desc;
-                cdPose = mm.methodTypeSymbol().returnType();
             } else if (desc.startsWith("(DDII)" + innerPrefix)) {
                 camUnprojectMethod = mName;
                 camUnprojectDesc = desc;
                 cdCanvasPos = mm.methodTypeSymbol().returnType();
             } else if (desc.startsWith("(FFII)" + innerPrefix)) {
                 camProjectMethod = mName;
-                camProjectDesc = desc;
                 cdScreenProj = mm.methodTypeSymbol().returnType();
             } else if ("(FF)Lnet/minecraft/world/phys/Vec3;".equals(desc) && mm.code().isPresent()) {
                 boolean saw8 = false;
@@ -539,7 +528,6 @@ public final class PaintZoomMapper {
                 cdCamera,
                 cdCanvasPos,
                 cdScreenProj,
-                cdPose,
                 cdFrameSize,
                 cdScreen,
                 cdTextbox,
@@ -554,7 +542,6 @@ public final class PaintZoomMapper {
                 camComputePoseMethod,
                 camComputePoseDesc,
                 camUnprojectDesc,
-                camProjectDesc,
                 camGetFrameSizeMethod,
                 frameWidthMethod,
                 frameHeightMethod,
