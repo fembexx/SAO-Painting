@@ -13,7 +13,7 @@ A lightweight standalone Java tool that attaches to a running **Sword Art Offlin
 ---
 
 ## Requirements
-- **Java 25 JDK** (needs `jdk.attach` from a JDK, not a JRE-only runtime)
+- **Java 25 JDK** (needs `jdk.attach` from a JDK, not a JRE-only runtime) (https://adoptium.net/temurin/releases/?version=25)
 - **Minecraft (NeoForge 26.2)** running **Sword Art Offline (`0.4.6`, `0.4.7`, or future updates)**
 
 ---
