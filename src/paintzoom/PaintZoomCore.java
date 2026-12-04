@@ -46,18 +46,10 @@ import static java.lang.constant.ConstantDescs.CD_void;
  */
 public final class PaintZoomCore {
 
-    public static final String CAMERA_INTERNAL = "com/cxrpss/saomod/q/mdljwmqjytevtptk";
-    public static final String SCREEN_INTERNAL = "com/cxrpss/saomod/q/vcztypmjilijrnwo";
-
     private static final ClassDesc CD_HOOK = ClassDesc.of("paintzoom.PaintZoomHook");
     private static final ClassDesc CD_OVERLAY = ClassDesc.of("paintzoom.PaintZoomOverlay");
-    private static final ClassDesc CD_CAMERA = ClassDesc.ofInternalName(CAMERA_INTERNAL);
-    private static final ClassDesc CD_CANVAS_POS = ClassDesc.ofInternalName(CAMERA_INTERNAL + "$odybabcrevyrvbud");
-    private static final ClassDesc CD_SCREEN_PROJ = ClassDesc.ofInternalName(CAMERA_INTERNAL + "$buqoqnuqgwanejqn");
-    private static final ClassDesc CD_FRAME_SIZE = ClassDesc.ofInternalName("com/cxrpss/saomod/q/sjktqkuauquqqirk");
-    private static final ClassDesc CD_SCREEN = ClassDesc.ofInternalName(SCREEN_INTERNAL);
-    private static final ClassDesc CD_TEXTBOX = ClassDesc.ofInternalName("com/cxrpss/saomod/q/qaxsjypcprzjptam");
-    private static final ClassDesc CD_DOC = ClassDesc.ofInternalName("com/cxrpss/saomod/q/kvxiaaqnsakcxrkx");
+    private static final ClassDesc CD_PAN = ClassDesc.of("paintzoom.PaintZoomPan");
+    private static final ClassDesc CD_MOUSE_EVENT = ClassDesc.ofInternalName("net/minecraft/client/input/MouseButtonEvent");
     private static final ClassDesc CD_GUI = ClassDesc.ofInternalName("net/minecraft/client/gui/GuiGraphicsExtractor");
     private static final ClassDesc CD_NATIVE_IMAGE = ClassDesc.ofInternalName("com/mojang/blaze3d/platform/NativeImage");
     private static final ClassDesc CD_DYN_TEX = ClassDesc.ofInternalName("net/minecraft/client/renderer/texture/DynamicTexture");
@@ -72,11 +64,18 @@ public final class PaintZoomCore {
     private static final ClassDesc CD_MATH = ClassDesc.of("java.lang.Math");
 
     private volatile ClassFileTransformer transformer;
+    private volatile PaintZoomMapper.Mappings mappings;
 
     public PaintZoomCore() {}
 
     public void install(Instrumentation inst) throws Exception {
-        ensureOverlayBootstrapped(inst);
+        ensureClassBootstrapped(inst, "paintzoom.PaintZoomOverlay", "/paintzoom/PaintZoomOverlay.class", "paintzoom-overlay-cls-");
+        ensureClassBootstrapped(inst, "paintzoom.PaintZoomPan", "/paintzoom/PaintZoomPan.class", "paintzoom-pan-cls-");
+
+        PaintZoomMapper.Mappings resolved = PaintZoomMapper.resolveFromInstrumentation(inst);
+        this.mappings = resolved;
+        System.out.println("[PaintingZoom] Auto-mapped: " + resolved.toSummaryString());
+
         ClassFileTransformer t = new ClassFileTransformer() {
             @Override
             public byte[] transform(
@@ -87,11 +86,11 @@ public final class PaintZoomCore {
                     ProtectionDomain protectionDomain,
                     byte[] classfileBuffer) {
                 try {
-                    if (CAMERA_INTERNAL.equals(className)) {
-                        return transformCamera(classfileBuffer, classFileFor(loader));
+                    if (resolved.cameraInternal.equals(className)) {
+                        return transformCamera(classfileBuffer, classFileFor(loader), resolved);
                     }
-                    if (SCREEN_INTERNAL.equals(className)) {
-                        return transformScreen(classfileBuffer, classFileFor(loader));
+                    if (resolved.screenInternal.equals(className)) {
+                        return transformScreen(classfileBuffer, classFileFor(loader), resolved);
                     }
                 } catch (Throwable ex) {
                     PaintZoomAgent.logError("Transform error for " + className, ex);
@@ -102,7 +101,7 @@ public final class PaintZoomCore {
 
         this.transformer = t;
         inst.addTransformer(t, true);
-        Class<?>[] targets = findLoadedTargetClasses(inst);
+        Class<?>[] targets = findLoadedTargetClasses(inst, resolved);
         if (targets.length > 0) {
             inst.retransformClasses(targets);
         }
@@ -111,34 +110,42 @@ public final class PaintZoomCore {
 
     public void uninstall(Instrumentation inst) throws Exception {
         ClassFileTransformer t = this.transformer;
+        PaintZoomMapper.Mappings m = this.mappings;
         this.transformer = null;
+        this.mappings = null;
         if (t != null) {
             inst.removeTransformer(t);
         }
-        Class<?>[] targets = findLoadedTargetClasses(inst);
+        Class<?>[] targets = (m != null) ? findLoadedTargetClasses(inst, m) : new Class<?>[0];
         if (targets.length > 0) {
             inst.retransformClasses(targets);
         }
         PaintZoomHook.reset();
+        PaintZoomPan.reset();
         PaintZoomOverlay.clearCache();
         System.out.println("[PaintingZoom] Core uninstalled (restored " + targets.length + " classes).");
     }
 
-    private static void ensureOverlayBootstrapped(Instrumentation inst) throws Exception {
+    private static void ensureClassBootstrapped(
+            Instrumentation inst,
+            String dotName,
+            String resourcePath,
+            String tempPrefix) throws Exception {
         try {
-            Class.forName("paintzoom.PaintZoomOverlay", false, null);
+            Class.forName(dotName, false, null);
             return;
         } catch (ClassNotFoundException ignored) {
         }
-        try (InputStream is = PaintZoomCore.class.getResourceAsStream("/paintzoom/PaintZoomOverlay.class")) {
+        String entryName = resourcePath.startsWith("/") ? resourcePath.substring(1) : resourcePath;
+        try (InputStream is = PaintZoomCore.class.getResourceAsStream(resourcePath)) {
             if (is == null) {
                 return;
             }
             byte[] bytes = is.readAllBytes();
-            Path tmp = Files.createTempFile("paintzoom-overlay-cls-", ".jar");
+            Path tmp = Files.createTempFile(tempPrefix, ".jar");
             tmp.toFile().deleteOnExit();
             try (JarOutputStream jos = new JarOutputStream(Files.newOutputStream(tmp))) {
-                jos.putNextEntry(new JarEntry("paintzoom/PaintZoomOverlay.class"));
+                jos.putNextEntry(new JarEntry(entryName));
                 jos.write(bytes);
                 jos.closeEntry();
             }
@@ -146,10 +153,10 @@ public final class PaintZoomCore {
         }
     }
 
-    private static Class<?>[] findLoadedTargetClasses(Instrumentation inst) {
+    private static Class<?>[] findLoadedTargetClasses(Instrumentation inst, PaintZoomMapper.Mappings m) {
         List<Class<?>> toRetransform = new ArrayList<>();
-        String cameraDot = CAMERA_INTERNAL.replace('/', '.');
-        String screenDot = SCREEN_INTERNAL.replace('/', '.');
+        String cameraDot = m.cameraInternal.replace('/', '.');
+        String screenDot = m.screenInternal.replace('/', '.');
         for (Class<?> cls : inst.getAllLoadedClasses()) {
             String name = cls.getName();
             if ((cameraDot.equals(name) || screenDot.equals(name)) && inst.isModifiableClass(cls)) {
@@ -169,11 +176,7 @@ public final class PaintZoomCore {
         return ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
     }
 
-    public static byte[] transformCamera(byte[] classBytes) {
-        return transformCamera(classBytes, ClassFile.of());
-    }
-
-    public static byte[] transformCamera(byte[] classBytes, ClassFile cf) {
+    public static byte[] transformCamera(byte[] classBytes, ClassFile cf, PaintZoomMapper.Mappings m) {
         ClassModel cm = cf.parse(classBytes);
         return cf.transformClass(cm, (classBuilder, classElement) -> {
             if (!(classElement instanceof MethodModel mm)) {
@@ -183,18 +186,18 @@ public final class PaintZoomCore {
             String name = mm.methodName().stringValue();
             String desc = mm.methodTypeSymbol().descriptorString();
 
-            if ("odybabcrevyrvbud".equals(name) && "(Lnet/minecraft/core/BlockPos;)V".equals(desc)) {
+            if (m.camEnterMethod.equals(name) && "(Lnet/minecraft/core/BlockPos;)V".equals(desc)) {
                 classBuilder.transformMethod(mm, MethodTransform.transformingCode((cb, ce) -> {
                     if (ce instanceof FieldInstruction fi
                             && fi.opcode() == Opcode.PUTSTATIC
-                            && fi.owner().asInternalName().equals(CAMERA_INTERNAL)
-                            && fi.name().stringValue().equals("ksjtzziexaymfubt")
+                            && fi.owner().asInternalName().equals(m.cameraInternal)
+                            && fi.name().stringValue().equals(m.camFovField)
                             && fi.typeSymbol().equals(CD_float)) {
-                        cb.invokestatic(CD_HOOK, "reset", MethodTypeDesc.of(CD_void));
+                        cb.invokestatic(CD_PAN, "reset", MethodTypeDesc.of(CD_void));
                     }
                     cb.with(ce);
                 }));
-            } else if ("odybabcrevyrvbud".equals(name) && "()V".equals(desc)) {
+            } else if (m.camExitMethod.equals(name) && "()V".equals(desc)) {
                 classBuilder.transformMethod(mm, MethodTransform.transformingCode(CodeTransform.ofStateful(() -> new CodeTransform() {
                     private boolean emitted = false;
 
@@ -202,22 +205,22 @@ public final class PaintZoomCore {
                     public void accept(CodeBuilder cb, CodeElement ce) {
                         if (!emitted) {
                             emitted = true;
-                            cb.invokestatic(CD_HOOK, "reset", MethodTypeDesc.of(CD_void));
+                            cb.invokestatic(CD_PAN, "reset", MethodTypeDesc.of(CD_void));
                         }
                         cb.with(ce);
                     }
                 })));
-            } else if ("odybabcrevyrvbud".equals(name) && "(I)V".equals(desc)) {
+            } else if (m.camZoomStepMethod.equals(name) && "(I)V".equals(desc)) {
                 classBuilder.transformMethod(mm, (mb, me) -> {
                     if (me instanceof CodeModel) {
                         mb.withCode(cb -> {
-                            cb.invokestatic(CD_CAMERA, "odybabcrevyrvbud", MethodTypeDesc.of(CD_boolean));
+                            cb.invokestatic(m.cdCamera, m.camIsActiveMethod, MethodTypeDesc.of(CD_boolean));
                             Label done = cb.newLabel();
                             cb.ifeq(done);
-                            cb.getstatic(CD_CAMERA, "ksjtzziexaymfubt", CD_float);
+                            cb.getstatic(m.cdCamera, m.camFovField, CD_float);
                             cb.iload(0);
-                            cb.invokestatic(CD_HOOK, "onZoomStep", MethodTypeDesc.of(CD_float, CD_float, CD_int));
-                            cb.putstatic(CD_CAMERA, "ksjtzziexaymfubt", CD_float);
+                            cb.invokestatic(CD_PAN, "onZoomStep", MethodTypeDesc.of(CD_float, CD_float, CD_int));
+                            cb.putstatic(m.cdCamera, m.camFovField, CD_float);
                             cb.labelBinding(done);
                             cb.return_();
                         });
@@ -225,36 +228,36 @@ public final class PaintZoomCore {
                         mb.with(me);
                     }
                 });
-            } else if ("odybabcrevyrvbud".equals(name)
-                    && ("(DDII)L" + CAMERA_INTERNAL + "$odybabcrevyrvbud;").equals(desc)) {
+            } else if (m.camUnprojectMethod.equals(name) && m.camUnprojectDesc.equals(desc)) {
+                String canvasPosInternal = m.cdCanvasPos.descriptorString()
+                        .substring(1, m.cdCanvasPos.descriptorString().length() - 1);
                 classBuilder.transformMethod(mm, MethodTransform.transformingCode((cb, ce) -> {
                     cb.with(ce);
                     if (ce instanceof InvokeInstruction inv
                             && inv.opcode() == Opcode.INVOKESPECIAL
-                            && inv.owner().asInternalName().equals(CAMERA_INTERNAL + "$odybabcrevyrvbud")
+                            && inv.owner().asInternalName().equals(canvasPosInternal)
                             && inv.name().stringValue().equals("<init>")) {
                         cb.dup();
                         cb.dup();
-                        cb.invokevirtual(CD_CANVAS_POS, "x", MethodTypeDesc.of(CD_float));
+                        cb.invokevirtual(m.cdCanvasPos, "x", MethodTypeDesc.of(CD_float));
                         cb.swap();
-                        cb.invokevirtual(CD_CANVAS_POS, "y", MethodTypeDesc.of(CD_float));
-                        cb.invokestatic(CD_HOOK, "recordHoverCanvas32", MethodTypeDesc.of(CD_void, CD_float, CD_float));
+                        cb.invokevirtual(m.cdCanvasPos, "y", MethodTypeDesc.of(CD_float));
+                        cb.invokestatic(CD_PAN, "recordHoverCanvas32", MethodTypeDesc.of(CD_void, CD_float, CD_float));
                     }
                 }));
-            } else if ("odybabcrevyrvbud".equals(name)
-                    && ("(F)L" + CAMERA_INTERNAL + "$ksjtzziexaymfubt;").equals(desc)) {
+            } else if (m.camComputePoseMethod.equals(name) && m.camComputePoseDesc.equals(desc)) {
                 classBuilder.transformMethod(mm, MethodTransform.transformingCode((cb, ce) -> {
                     if (ce instanceof ConstantInstruction ci && ci.constantValue() instanceof Double d) {
                         if (d == 8.0d) {
-                            cb.invokestatic(CD_CAMERA, "odybabcrevyrvbud", MethodTypeDesc.of(CD_FRAME_SIZE));
-                            cb.invokevirtual(CD_FRAME_SIZE, "buqoqnuqgwanejqn", MethodTypeDesc.of(CD_float));
-                            cb.invokestatic(CD_HOOK, "computeLocalX", MethodTypeDesc.of(CD_double, CD_float));
+                            cb.invokestatic(m.cdCamera, m.camGetFrameSizeMethod, MethodTypeDesc.of(m.cdFrameSize));
+                            cb.invokevirtual(m.cdFrameSize, m.frameWidthMethod, MethodTypeDesc.of(CD_float));
+                            cb.invokestatic(CD_PAN, "computeLocalX", MethodTypeDesc.of(CD_double, CD_float));
                             return;
                         }
                         if (d == 20.0d) {
-                            cb.invokestatic(CD_CAMERA, "odybabcrevyrvbud", MethodTypeDesc.of(CD_FRAME_SIZE));
-                            cb.invokevirtual(CD_FRAME_SIZE, "ghcceebthnwjdiir", MethodTypeDesc.of(CD_float));
-                            cb.invokestatic(CD_HOOK, "computeLocalY", MethodTypeDesc.of(CD_double, CD_float));
+                            cb.invokestatic(m.cdCamera, m.camGetFrameSizeMethod, MethodTypeDesc.of(m.cdFrameSize));
+                            cb.invokevirtual(m.cdFrameSize, m.frameHeightMethod, MethodTypeDesc.of(CD_float));
+                            cb.invokestatic(CD_PAN, "computeLocalY", MethodTypeDesc.of(CD_double, CD_float));
                             return;
                         }
                     }
@@ -266,11 +269,7 @@ public final class PaintZoomCore {
         });
     }
 
-    public static byte[] transformScreen(byte[] classBytes) {
-        return transformScreen(classBytes, ClassFile.of());
-    }
-
-    public static byte[] transformScreen(byte[] classBytes, ClassFile cf) {
+    public static byte[] transformScreen(byte[] classBytes, ClassFile cf, PaintZoomMapper.Mappings m) {
         ClassModel cm = cf.parse(classBytes);
 
         ClassTransform methodTransforms = (classBuilder, classElement) -> {
@@ -292,13 +291,13 @@ public final class PaintZoomCore {
                             cb.ifeq(retTrue);
 
                             cb.aload(0);
-                            cb.getfield(CD_SCREEN, "odybabcrevyrvbud", CD_TEXTBOX);
-                            cb.invokevirtual(CD_TEXTBOX, "odybabcrevyrvbud", MethodTypeDesc.of(CD_boolean));
+                            cb.getfield(m.cdScreen, m.textboxField1, m.cdTextbox);
+                            cb.invokevirtual(m.cdTextbox, m.textboxIsFocusedMethod, MethodTypeDesc.of(CD_boolean));
                             cb.ifne(retTrue);
 
                             cb.aload(0);
-                            cb.getfield(CD_SCREEN, "ksjtzziexaymfubt", CD_TEXTBOX);
-                            cb.invokevirtual(CD_TEXTBOX, "odybabcrevyrvbud", MethodTypeDesc.of(CD_boolean));
+                            cb.getfield(m.cdScreen, m.textboxField2, m.cdTextbox);
+                            cb.invokevirtual(m.cdTextbox, m.textboxIsFocusedMethod, MethodTypeDesc.of(CD_boolean));
                             cb.ifne(retTrue);
 
                             cb.dload(7);
@@ -312,7 +311,7 @@ public final class PaintZoomCore {
                             cb.labelBinding(neg);
                             cb.iconst_m1();
                             cb.labelBinding(doZoom);
-                            cb.invokestatic(CD_CAMERA, "odybabcrevyrvbud", MethodTypeDesc.of(CD_void, CD_int));
+                            cb.invokestatic(m.cdCamera, m.camZoomStepMethod, MethodTypeDesc.of(CD_void, CD_int));
 
                             cb.labelBinding(retTrue);
                             cb.iconst_1();
@@ -322,7 +321,207 @@ public final class PaintZoomCore {
                         mb.with(me);
                     }
                 });
-            } else if ("odybabcrevyrvbud".equals(name) && "(DD)Z".equals(desc)) {
+            } else if ("mouseClicked".equals(name)
+                    && "(Lnet/minecraft/client/input/MouseButtonEvent;Z)Z".equals(desc)) {
+                classBuilder.transformMethod(mm, MethodTransform.transformingCode(CodeTransform.ofStateful(() -> new CodeTransform() {
+                    private boolean injected = false;
+
+                    @Override
+                    public void accept(CodeBuilder cb, CodeElement ce) {
+                        cb.with(ce);
+                        if (!injected && ce instanceof StoreInstruction si
+                                && si.opcode() == Opcode.DSTORE && si.slot() == 5) {
+                            injected = true;
+                            Label cont = cb.newLabel();
+                            cb.aload(1);
+                            cb.invokevirtual(CD_MOUSE_EVENT, "button", MethodTypeDesc.of(CD_int));
+                            cb.iconst_1();
+                            cb.if_icmpne(cont);
+
+                            cb.aload(0);
+                            cb.aload(1);
+                            cb.invokevirtual(CD_MOUSE_EVENT, "x", MethodTypeDesc.of(CD_double));
+                            cb.aload(1);
+                            cb.invokevirtual(CD_MOUSE_EVENT, "y", MethodTypeDesc.of(CD_double));
+                            cb.invokevirtual(m.cdScreen, m.screenIsOverUiMethod, MethodTypeDesc.of(CD_boolean, CD_double, CD_double));
+                            cb.ifne(cont);
+
+                            cb.aload(1);
+                            cb.invokevirtual(CD_MOUSE_EVENT, "x", MethodTypeDesc.of(CD_double));
+                            cb.aload(1);
+                            cb.invokevirtual(CD_MOUSE_EVENT, "y", MethodTypeDesc.of(CD_double));
+                            cb.invokestatic(CD_PAN, "onRightPress", MethodTypeDesc.of(CD_void, CD_double, CD_double));
+                            cb.iconst_1();
+                            cb.ireturn();
+
+                            cb.labelBinding(cont);
+                        }
+                    }
+                })));
+            } else if ("mouseDragged".equals(name)
+                    && "(Lnet/minecraft/client/input/MouseButtonEvent;DD)Z".equals(desc)) {
+                classBuilder.transformMethod(mm, MethodTransform.transformingCode(CodeTransform.ofStateful(() -> new CodeTransform() {
+                    private boolean injected = false;
+
+                    @Override
+                    public void accept(CodeBuilder cb, CodeElement ce) {
+                        if (!injected) {
+                            injected = true;
+                            int tlSlot = cb.allocateLocal(TypeKind.REFERENCE);
+                            int brSlot = cb.allocateLocal(TypeKind.REFERENCE);
+                            Label notRight = cb.newLabel();
+                            Label skipPan = cb.newLabel();
+
+                            cb.aload(1);
+                            cb.invokevirtual(CD_MOUSE_EVENT, "button", MethodTypeDesc.of(CD_int));
+                            cb.iconst_1();
+                            cb.if_icmpne(notRight);
+
+                            cb.fconst_0();
+                            cb.fconst_0();
+                            cb.aload(0);
+                            cb.getfield(m.cdScreen, "width", CD_int);
+                            cb.aload(0);
+                            cb.getfield(m.cdScreen, "height", CD_int);
+                            cb.invokestatic(m.cdCamera, m.camProjectMethod,
+                                    MethodTypeDesc.of(m.cdScreenProj, CD_float, CD_float, CD_int, CD_int));
+                            cb.astore(tlSlot);
+
+                            cb.ldc(32.0f);
+                            cb.ldc(32.0f);
+                            cb.aload(0);
+                            cb.getfield(m.cdScreen, "width", CD_int);
+                            cb.aload(0);
+                            cb.getfield(m.cdScreen, "height", CD_int);
+                            cb.invokestatic(m.cdCamera, m.camProjectMethod,
+                                    MethodTypeDesc.of(m.cdScreenProj, CD_float, CD_float, CD_int, CD_int));
+                            cb.astore(brSlot);
+
+                            cb.aload(tlSlot);
+                            cb.ifnull(skipPan);
+                            cb.aload(brSlot);
+                            cb.ifnull(skipPan);
+
+                            cb.aload(1);
+                            cb.invokevirtual(CD_MOUSE_EVENT, "x", MethodTypeDesc.of(CD_double));
+                            cb.aload(1);
+                            cb.invokevirtual(CD_MOUSE_EVENT, "y", MethodTypeDesc.of(CD_double));
+                            cb.aload(brSlot);
+                            cb.invokevirtual(m.cdScreenProj, "x", MethodTypeDesc.of(CD_double));
+                            cb.aload(tlSlot);
+                            cb.invokevirtual(m.cdScreenProj, "x", MethodTypeDesc.of(CD_double));
+                            cb.dsub();
+                            cb.aload(brSlot);
+                            cb.invokevirtual(m.cdScreenProj, "y", MethodTypeDesc.of(CD_double));
+                            cb.aload(tlSlot);
+                            cb.invokevirtual(m.cdScreenProj, "y", MethodTypeDesc.of(CD_double));
+                            cb.dsub();
+                            cb.invokestatic(CD_PAN, "onRightDrag",
+                                    MethodTypeDesc.of(CD_void, CD_double, CD_double, CD_double, CD_double));
+
+                            cb.labelBinding(skipPan);
+                            cb.aload(0);
+                            cb.aload(1);
+                            cb.invokevirtual(CD_MOUSE_EVENT, "x", MethodTypeDesc.of(CD_double));
+                            cb.aload(1);
+                            cb.invokevirtual(CD_MOUSE_EVENT, "y", MethodTypeDesc.of(CD_double));
+                            cb.invokevirtual(m.cdScreen, m.screenUpdateHoverMethod,
+                                    MethodTypeDesc.of(CD_void, CD_double, CD_double));
+                            cb.iconst_1();
+                            cb.ireturn();
+
+                            cb.labelBinding(notRight);
+                        }
+                        cb.with(ce);
+                    }
+                })));
+            } else if ("mouseReleased".equals(name)
+                    && "(Lnet/minecraft/client/input/MouseButtonEvent;)Z".equals(desc)) {
+                classBuilder.transformMethod(mm, MethodTransform.transformingCode(CodeTransform.ofStateful(() -> new CodeTransform() {
+                    private boolean injected = false;
+
+                    @Override
+                    public void accept(CodeBuilder cb, CodeElement ce) {
+                        if (!injected) {
+                            injected = true;
+                            int cellSlot = cb.allocateLocal(TypeKind.REFERENCE);
+                            int docSlot = cb.allocateLocal(TypeKind.REFERENCE);
+                            int compSlot = cb.allocateLocal(TypeKind.REFERENCE);
+                            int idxSlot = cb.allocateLocal(TypeKind.INT);
+                            int colSlot = cb.allocateLocal(TypeKind.INT);
+                            Label notRight = cb.newLabel();
+
+                            cb.aload(1);
+                            cb.invokevirtual(CD_MOUSE_EVENT, "button", MethodTypeDesc.of(CD_int));
+                            cb.iconst_1();
+                            cb.if_icmpne(notRight);
+
+                            cb.invokestatic(CD_PAN, "consumeQuickRightClick", MethodTypeDesc.of(CD_boolean));
+                            cb.ifeq(notRight);
+
+                            cb.aload(0);
+                            cb.aload(1);
+                            cb.invokevirtual(CD_MOUSE_EVENT, "x", MethodTypeDesc.of(CD_double));
+                            cb.aload(1);
+                            cb.invokevirtual(CD_MOUSE_EVENT, "y", MethodTypeDesc.of(CD_double));
+                            cb.invokevirtual(m.cdScreen, m.screenCellAtMethod,
+                                    MethodTypeDesc.of(CD_int.arrayType(), CD_double, CD_double));
+                            cb.astore(cellSlot);
+                            cb.aload(cellSlot);
+                            cb.ifnull(notRight);
+
+                            cb.aload(0);
+                            cb.getfield(m.cdScreen, m.screenDocField, m.cdDoc);
+                            cb.astore(docSlot);
+                            cb.aload(docSlot);
+                            cb.ifnull(notRight);
+
+                            cb.aload(0);
+                            cb.getfield(m.cdScreen, m.screenExportingField, CD_boolean);
+                            cb.ifne(notRight);
+
+                            cb.aload(0);
+                            cb.getfield(m.cdScreen, m.screenCompositeField, CD_int.arrayType());
+                            cb.astore(compSlot);
+                            cb.aload(compSlot);
+                            cb.ifnull(notRight);
+
+                            cb.aload(cellSlot);
+                            cb.iconst_1();
+                            cb.iaload();
+                            cb.aload(docSlot);
+                            cb.invokevirtual(m.cdDoc, "width", MethodTypeDesc.of(CD_int));
+                            cb.imul();
+                            cb.aload(cellSlot);
+                            cb.iconst_0();
+                            cb.iaload();
+                            cb.iadd();
+                            cb.istore(idxSlot);
+
+                            cb.iload(idxSlot);
+                            cb.iflt(notRight);
+                            cb.iload(idxSlot);
+                            cb.aload(compSlot);
+                            cb.arraylength();
+                            cb.if_icmpge(notRight);
+
+                            cb.aload(compSlot);
+                            cb.iload(idxSlot);
+                            cb.iaload();
+                            cb.istore(colSlot);
+                            cb.iload(colSlot);
+                            cb.ifle(notRight);
+
+                            cb.aload(0);
+                            cb.iload(colSlot);
+                            cb.putfield(m.cdScreen, m.screenSelectedColorField, CD_int);
+
+                            cb.labelBinding(notRight);
+                        }
+                        cb.with(ce);
+                    }
+                })));
+            } else if (m.screenIsOverUiMethod.equals(name) && "(DD)Z".equals(desc)) {
                 classBuilder.transformMethod(mm, MethodTransform.transformingCode((cb, ce) -> {
                     cb.with(ce);
                     if (ce instanceof StoreInstruction si && si.opcode() == Opcode.DSTORE && si.slot() == 7) {
@@ -349,8 +548,8 @@ public final class PaintZoomCore {
                             if ("net/minecraft/client/gui/GuiGraphicsExtractor".equals(owner)
                                     && "pose".equals(mName)) {
                                 cb.pop();
-                                emitDrawOverlay(cb);
-                                emitDrawGrid(cb);
+                                emitDrawOverlay(cb, m);
+                                emitDrawGrid(cb, m);
                                 cb.aload(1);
                                 cb.with(ce);
                                 return;
@@ -372,8 +571,8 @@ public final class PaintZoomCore {
                                     cb.dload(7);
                                     cb.invokestatic(CD_HOOK, "isGridEnabled", MethodTypeDesc.of(CD_boolean));
                                     cb.invokevirtual(
-                                            CD_SCREEN,
-                                            "odybabcrevyrvbud",
+                                            m.cdScreen,
+                                            m.screenDrawButtonMethod,
                                             MethodTypeDesc.of(
                                                     CD_void, CD_GUI, CD_int, CD_int, CD_int, CD_int,
                                                     CD_String, CD_boolean, CD_RUNNABLE, CD_double, CD_double, CD_boolean));
@@ -392,7 +591,7 @@ public final class PaintZoomCore {
         return cf.transformClass(cm, methodTransforms);
     }
 
-    private static void emitDrawGrid(CodeBuilder code) {
+    private static void emitDrawGrid(CodeBuilder code, PaintZoomMapper.Mappings m) {
         int docSlot = code.allocateLocal(TypeKind.REFERENCE);
         int tlSlot = code.allocateLocal(TypeKind.REFERENCE);
         int brSlot = code.allocateLocal(TypeKind.REFERENCE);
@@ -418,7 +617,7 @@ public final class PaintZoomCore {
         code.ifeq(ret);
 
         code.aload(0);
-        code.getfield(CD_SCREEN, "odybabcrevyrvbud", CD_DOC);
+        code.getfield(m.cdScreen, m.screenDocField, m.cdDoc);
         code.astore(docSlot);
         code.aload(docSlot);
         code.ifnull(ret);
@@ -426,11 +625,11 @@ public final class PaintZoomCore {
         code.fconst_0();
         code.fconst_0();
         code.aload(0);
-        code.getfield(CD_SCREEN, "width", CD_int);
+        code.getfield(m.cdScreen, "width", CD_int);
         code.aload(0);
-        code.getfield(CD_SCREEN, "height", CD_int);
-        code.invokestatic(CD_CAMERA, "odybabcrevyrvbud",
-                MethodTypeDesc.of(CD_SCREEN_PROJ, CD_float, CD_float, CD_int, CD_int));
+        code.getfield(m.cdScreen, "height", CD_int);
+        code.invokestatic(m.cdCamera, m.camProjectMethod,
+                MethodTypeDesc.of(m.cdScreenProj, CD_float, CD_float, CD_int, CD_int));
         code.astore(tlSlot);
         code.aload(tlSlot);
         code.ifnull(ret);
@@ -438,48 +637,48 @@ public final class PaintZoomCore {
         code.ldc(32.0f);
         code.ldc(32.0f);
         code.aload(0);
-        code.getfield(CD_SCREEN, "width", CD_int);
+        code.getfield(m.cdScreen, "width", CD_int);
         code.aload(0);
-        code.getfield(CD_SCREEN, "height", CD_int);
-        code.invokestatic(CD_CAMERA, "odybabcrevyrvbud",
-                MethodTypeDesc.of(CD_SCREEN_PROJ, CD_float, CD_float, CD_int, CD_int));
+        code.getfield(m.cdScreen, "height", CD_int);
+        code.invokestatic(m.cdCamera, m.camProjectMethod,
+                MethodTypeDesc.of(m.cdScreenProj, CD_float, CD_float, CD_int, CD_int));
         code.astore(brSlot);
         code.aload(brSlot);
         code.ifnull(ret);
 
         code.aload(tlSlot);
-        code.invokevirtual(CD_SCREEN_PROJ, "x", MethodTypeDesc.of(CD_double));
+        code.invokevirtual(m.cdScreenProj, "x", MethodTypeDesc.of(CD_double));
         code.aload(brSlot);
-        code.invokevirtual(CD_SCREEN_PROJ, "x", MethodTypeDesc.of(CD_double));
+        code.invokevirtual(m.cdScreenProj, "x", MethodTypeDesc.of(CD_double));
         code.invokestatic(CD_MATH, "min", MethodTypeDesc.of(CD_double, CD_double, CD_double));
         code.dstore(x0Slot);
 
         code.aload(tlSlot);
-        code.invokevirtual(CD_SCREEN_PROJ, "x", MethodTypeDesc.of(CD_double));
+        code.invokevirtual(m.cdScreenProj, "x", MethodTypeDesc.of(CD_double));
         code.aload(brSlot);
-        code.invokevirtual(CD_SCREEN_PROJ, "x", MethodTypeDesc.of(CD_double));
+        code.invokevirtual(m.cdScreenProj, "x", MethodTypeDesc.of(CD_double));
         code.invokestatic(CD_MATH, "max", MethodTypeDesc.of(CD_double, CD_double, CD_double));
         code.dstore(x1Slot);
 
         code.aload(tlSlot);
-        code.invokevirtual(CD_SCREEN_PROJ, "y", MethodTypeDesc.of(CD_double));
+        code.invokevirtual(m.cdScreenProj, "y", MethodTypeDesc.of(CD_double));
         code.aload(brSlot);
-        code.invokevirtual(CD_SCREEN_PROJ, "y", MethodTypeDesc.of(CD_double));
+        code.invokevirtual(m.cdScreenProj, "y", MethodTypeDesc.of(CD_double));
         code.invokestatic(CD_MATH, "min", MethodTypeDesc.of(CD_double, CD_double, CD_double));
         code.dstore(y0Slot);
 
         code.aload(tlSlot);
-        code.invokevirtual(CD_SCREEN_PROJ, "y", MethodTypeDesc.of(CD_double));
+        code.invokevirtual(m.cdScreenProj, "y", MethodTypeDesc.of(CD_double));
         code.aload(brSlot);
-        code.invokevirtual(CD_SCREEN_PROJ, "y", MethodTypeDesc.of(CD_double));
+        code.invokevirtual(m.cdScreenProj, "y", MethodTypeDesc.of(CD_double));
         code.invokestatic(CD_MATH, "max", MethodTypeDesc.of(CD_double, CD_double, CD_double));
         code.dstore(y1Slot);
 
         code.aload(docSlot);
-        code.invokevirtual(CD_DOC, "width", MethodTypeDesc.of(CD_int));
+        code.invokevirtual(m.cdDoc, "width", MethodTypeDesc.of(CD_int));
         code.istore(wSlot);
         code.aload(docSlot);
-        code.invokevirtual(CD_DOC, "height", MethodTypeDesc.of(CD_int));
+        code.invokevirtual(m.cdDoc, "height", MethodTypeDesc.of(CD_int));
         code.istore(hSlot);
         code.iload(wSlot);
         code.ifle(ret);
@@ -553,7 +752,7 @@ public final class PaintZoomCore {
         code.istore(cy0Slot);
 
         code.aload(0);
-        code.getfield(CD_SCREEN, "width", CD_int);
+        code.getfield(m.cdScreen, "width", CD_int);
         code.dload(x1Slot);
         code.invokestatic(CD_MATH, "ceil", MethodTypeDesc.of(CD_double, CD_double));
         code.d2i();
@@ -561,7 +760,7 @@ public final class PaintZoomCore {
         code.istore(cx1Slot);
 
         code.aload(0);
-        code.getfield(CD_SCREEN, "height", CD_int);
+        code.getfield(m.cdScreen, "height", CD_int);
         code.dload(y1Slot);
         code.invokestatic(CD_MATH, "ceil", MethodTypeDesc.of(CD_double, CD_double));
         code.d2i();
@@ -592,7 +791,7 @@ public final class PaintZoomCore {
         code.iflt(vNext);
         code.iload(posSlot);
         code.aload(0);
-        code.getfield(CD_SCREEN, "width", CD_int);
+        code.getfield(m.cdScreen, "width", CD_int);
         code.if_icmpge(vNext);
 
         Label vMajor = code.newLabel();
@@ -650,7 +849,7 @@ public final class PaintZoomCore {
         code.iflt(hNext);
         code.iload(posSlot);
         code.aload(0);
-        code.getfield(CD_SCREEN, "height", CD_int);
+        code.getfield(m.cdScreen, "height", CD_int);
         code.if_icmpge(hNext);
 
         Label hMajor = code.newLabel();
@@ -687,7 +886,7 @@ public final class PaintZoomCore {
         code.labelBinding(ret);
     }
 
-    private static void emitDrawOverlay(CodeBuilder code) {
+    private static void emitDrawOverlay(CodeBuilder code, PaintZoomMapper.Mappings m) {
         int owSlot = code.allocateLocal(TypeKind.INT);
         int ohSlot = code.allocateLocal(TypeKind.INT);
         int verSlot = code.allocateLocal(TypeKind.INT);
@@ -839,11 +1038,11 @@ public final class PaintZoomCore {
         code.fconst_0();
         code.fconst_0();
         code.aload(0);
-        code.getfield(CD_SCREEN, "width", CD_int);
+        code.getfield(m.cdScreen, "width", CD_int);
         code.aload(0);
-        code.getfield(CD_SCREEN, "height", CD_int);
-        code.invokestatic(CD_CAMERA, "odybabcrevyrvbud",
-                MethodTypeDesc.of(CD_SCREEN_PROJ, CD_float, CD_float, CD_int, CD_int));
+        code.getfield(m.cdScreen, "height", CD_int);
+        code.invokestatic(m.cdCamera, m.camProjectMethod,
+                MethodTypeDesc.of(m.cdScreenProj, CD_float, CD_float, CD_int, CD_int));
         code.astore(tlSlot);
         code.aload(tlSlot);
         code.ifnull(ret);
@@ -851,40 +1050,40 @@ public final class PaintZoomCore {
         code.ldc(32.0f);
         code.ldc(32.0f);
         code.aload(0);
-        code.getfield(CD_SCREEN, "width", CD_int);
+        code.getfield(m.cdScreen, "width", CD_int);
         code.aload(0);
-        code.getfield(CD_SCREEN, "height", CD_int);
-        code.invokestatic(CD_CAMERA, "odybabcrevyrvbud",
-                MethodTypeDesc.of(CD_SCREEN_PROJ, CD_float, CD_float, CD_int, CD_int));
+        code.getfield(m.cdScreen, "height", CD_int);
+        code.invokestatic(m.cdCamera, m.camProjectMethod,
+                MethodTypeDesc.of(m.cdScreenProj, CD_float, CD_float, CD_int, CD_int));
         code.astore(brSlot);
         code.aload(brSlot);
         code.ifnull(ret);
 
         code.aload(tlSlot);
-        code.invokevirtual(CD_SCREEN_PROJ, "x", MethodTypeDesc.of(CD_double));
+        code.invokevirtual(m.cdScreenProj, "x", MethodTypeDesc.of(CD_double));
         code.aload(brSlot);
-        code.invokevirtual(CD_SCREEN_PROJ, "x", MethodTypeDesc.of(CD_double));
+        code.invokevirtual(m.cdScreenProj, "x", MethodTypeDesc.of(CD_double));
         code.invokestatic(CD_MATH, "min", MethodTypeDesc.of(CD_double, CD_double, CD_double));
         code.dstore(x0Slot);
 
         code.aload(tlSlot);
-        code.invokevirtual(CD_SCREEN_PROJ, "x", MethodTypeDesc.of(CD_double));
+        code.invokevirtual(m.cdScreenProj, "x", MethodTypeDesc.of(CD_double));
         code.aload(brSlot);
-        code.invokevirtual(CD_SCREEN_PROJ, "x", MethodTypeDesc.of(CD_double));
+        code.invokevirtual(m.cdScreenProj, "x", MethodTypeDesc.of(CD_double));
         code.invokestatic(CD_MATH, "max", MethodTypeDesc.of(CD_double, CD_double, CD_double));
         code.dstore(x1Slot);
 
         code.aload(tlSlot);
-        code.invokevirtual(CD_SCREEN_PROJ, "y", MethodTypeDesc.of(CD_double));
+        code.invokevirtual(m.cdScreenProj, "y", MethodTypeDesc.of(CD_double));
         code.aload(brSlot);
-        code.invokevirtual(CD_SCREEN_PROJ, "y", MethodTypeDesc.of(CD_double));
+        code.invokevirtual(m.cdScreenProj, "y", MethodTypeDesc.of(CD_double));
         code.invokestatic(CD_MATH, "min", MethodTypeDesc.of(CD_double, CD_double, CD_double));
         code.dstore(y0Slot);
 
         code.aload(tlSlot);
-        code.invokevirtual(CD_SCREEN_PROJ, "y", MethodTypeDesc.of(CD_double));
+        code.invokevirtual(m.cdScreenProj, "y", MethodTypeDesc.of(CD_double));
         code.aload(brSlot);
-        code.invokevirtual(CD_SCREEN_PROJ, "y", MethodTypeDesc.of(CD_double));
+        code.invokevirtual(m.cdScreenProj, "y", MethodTypeDesc.of(CD_double));
         code.invokestatic(CD_MATH, "max", MethodTypeDesc.of(CD_double, CD_double, CD_double));
         code.dstore(y1Slot);
 

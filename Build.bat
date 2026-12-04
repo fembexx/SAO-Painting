@@ -11,7 +11,7 @@ if errorlevel 1 (
   exit /b 1
 )
 
-javac -encoding UTF-8 --release 25 -d "build\classes" "src\paintzoom\PaintZoomHook.java" "src\paintzoom\PaintZoomOverlay.java" "src\paintzoom\PaintZoomCore.java" "src\paintzoom\PaintZoomAgent.java" "src\paintzoom\Main.java"
+javac -encoding UTF-8 --release 25 -d "build\classes" "src\paintzoom\PaintZoomHook.java" "src\paintzoom\PaintZoomOverlay.java" "src\paintzoom\PaintZoomPan.java" "src\paintzoom\PaintZoomMapper.java" "src\paintzoom\PaintZoomCore.java" "src\paintzoom\PaintZoomAgent.java" "src\paintzoom\Main.java"
 if errorlevel 1 (
   echo COMPILE FAILED.
   exit /b 1
@@ -22,6 +22,7 @@ if errorlevel 1 (
   echo Main-Class: paintzoom.Launcher
   echo Agent-Class: paintzoom.PaintZoomAgent
   echo Can-Retransform-Classes: true
+  echo Can-Redefine-Classes: true
   echo.
 ) > "build\MANIFEST.MF"
 

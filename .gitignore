@@ -1,0 +1,23 @@
+# Build output
+build/
+*.class
+
+# Keep prebuilt PaintingZoom.jar tracked for users downloading the repo directly
+!PaintingZoom.jar
+
+# Archives & temp files
+*.zip
+*.log
+*.tmp
+hs_err_pid*
+replay_pid*
+
+# IDE & editor files
+.idea/
+.vscode/
+*.iml
+
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini

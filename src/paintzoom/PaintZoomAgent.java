@@ -104,6 +104,7 @@ public final class PaintZoomAgent {
         try (JarOutputStream jos = new JarOutputStream(Files.newOutputStream(tempHookJar))) {
             writeResourceToJar(jos, "paintzoom/PaintZoomHook.class");
             writeResourceToJar(jos, "paintzoom/PaintZoomOverlay.class");
+            writeResourceToJar(jos, "paintzoom/PaintZoomPan.class");
         }
         return tempHookJar.toFile();
     }

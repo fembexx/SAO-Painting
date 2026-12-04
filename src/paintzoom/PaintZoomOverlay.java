@@ -8,7 +8,7 @@ import java.util.function.Supplier;
 /**
  * Bootstrap-loaded overlay state & background file watcher.
  * MUST ONLY depend on java.base classes.
- * All file I/O and JSON parsing run off the Minecraft render thread on a low-priority daemon.
+ * All file I/O, JSON parsing, and color filtering run off the Minecraft render thread on a low-priority daemon.
  */
 public final class PaintZoomOverlay {
 
@@ -20,9 +20,12 @@ public final class PaintZoomOverlay {
     private static volatile long lastCfgMtime = -1L;
 
     private static volatile boolean enabled = false;
+    private static volatile boolean filterNone = false;
+    private static volatile String lastFilterSpec = "all";
     private static volatile int tintArgb = (Math.round(45 * 255.0f / 100.0f) << 24) | 0x00FFFFFF;
     private static volatile int width = 0;
     private static volatile int height = 0;
+    private static volatile int[] rawPixels = null;
     private static volatile int[] pixels = null;
     private static volatile int pixelVersion = 0;
 
@@ -61,7 +64,7 @@ public final class PaintZoomOverlay {
 
     public static boolean isActive() {
         ensureWatcher();
-        return enabled && width > 0 && height > 0 && pixels != null;
+        return enabled && !filterNone && width > 0 && height > 0 && pixels != null;
     }
 
     public static int getPixelVersion() {
@@ -115,12 +118,14 @@ public final class PaintZoomOverlay {
     }
 
     private static void pollOnce() {
+        boolean jsonChanged = false;
         try {
             if (!Files.isRegularFile(OVERLAY_FILE)) {
-                if (lastJsonMtime != -1L || pixels != null) {
+                if (lastJsonMtime != -1L || rawPixels != null || pixels != null) {
                     enabled = false;
                     width = 0;
                     height = 0;
+                    rawPixels = null;
                     pixels = null;
                     lastJsonMtime = -1L;
                     pixelVersion++;
@@ -136,6 +141,7 @@ public final class PaintZoomOverlay {
                     String json = Files.readString(OVERLAY_FILE, StandardCharsets.UTF_8);
                     if (parseJsonFast(json)) {
                         lastJsonMtime = mtime;
+                        jsonChanged = true;
                         if (!Files.isRegularFile(CONFIG_FILE)) {
                             enabled = true;
                         }
@@ -145,26 +151,37 @@ public final class PaintZoomOverlay {
         } catch (Exception ignored) {
         }
 
+        boolean filterChanged = false;
         try {
             if (!Files.isRegularFile(CONFIG_FILE)) {
                 if (lastCfgMtime != -1L) {
                     lastCfgMtime = -1L;
                 }
+                if (!"all".equals(lastFilterSpec)) {
+                    lastFilterSpec = "all";
+                    filterChanged = true;
+                }
             } else {
                 long cfgMtime = Files.getLastModifiedTime(CONFIG_FILE).toMillis();
                 if (cfgMtime != lastCfgMtime) {
                     String cfg = Files.readString(CONFIG_FILE, StandardCharsets.UTF_8);
-                    parseConfig(cfg);
+                    filterChanged = parseConfig(cfg);
                     lastCfgMtime = cfgMtime;
                 }
             }
         } catch (Exception ignored) {
         }
+
+        if (jsonChanged || filterChanged) {
+            applyColorFilter();
+        }
     }
 
-    private static void parseConfig(String cfg) {
+    private static boolean parseConfig(String cfg) {
         boolean nextEnabled = enabled;
         int nextOpacity = -1;
+        String nextFilter = lastFilterSpec;
+
         int start = 0;
         int len = cfg.length();
         while (start < len) {
@@ -178,13 +195,121 @@ public final class PaintZoomOverlay {
                     nextOpacity = Integer.parseInt(line.substring(8).trim());
                 } catch (NumberFormatException ignored) {
                 }
+            } else if (line.startsWith("filter=")) {
+                String f = line.substring(7).trim();
+                nextFilter = f.isEmpty() ? "none" : f;
             }
         }
+
         if (nextOpacity >= 5 && nextOpacity <= 95) {
             int alpha = Math.round((nextOpacity * 255.0f) / 100.0f);
             tintArgb = ((alpha & 0xFF) << 24) | 0x00FFFFFF;
         }
         enabled = nextEnabled;
+        if (!nextFilter.equals(lastFilterSpec)) {
+            lastFilterSpec = nextFilter;
+            return true;
+        }
+        return false;
+    }
+
+    private static void applyColorFilter() {
+        int[] raw = rawPixels;
+        if (raw == null) {
+            pixels = null;
+            filterNone = false;
+            return;
+        }
+
+        String spec = lastFilterSpec;
+        if (spec == null || "all".equals(spec)) {
+            filterNone = false;
+            pixels = raw;
+            pixelVersion++;
+            return;
+        }
+        if ("none".equals(spec) || spec.isEmpty()) {
+            filterNone = true;
+            pixels = new int[raw.length];
+            pixelVersion++;
+            return;
+        }
+
+        // Count hex entries (comma-separated 6-digit hex codes)
+        int len = spec.length();
+        int count = 1;
+        for (int i = 0; i < len; i++) {
+            if (spec.charAt(i) == ',') {
+                count++;
+            }
+        }
+
+        int cap = Integer.highestOneBit(Math.max(16, count * 2) - 1) << 1;
+        int mask = cap - 1;
+        int[] table = new int[cap];
+        int validCount = 0;
+
+        int pos = 0;
+        while (pos < len) {
+            int comma = spec.indexOf(',', pos);
+            int end = comma < 0 ? len : comma;
+            while (pos < end && spec.charAt(pos) <= ' ') pos++;
+            if (pos < end && spec.charAt(pos) == '#') pos++;
+            if (end - pos >= 6) {
+                int rgb = parseHex6(spec, pos);
+                if (rgb >= 0) {
+                    int key = 0xFF000000 | rgb;
+                    int slot = mixHash(key) & mask;
+                    while (table[slot] != 0 && table[slot] != key) {
+                        slot = (slot + 1) & mask;
+                    }
+                    if (table[slot] == 0) {
+                        table[slot] = key;
+                        validCount++;
+                    }
+                }
+            }
+            if (comma < 0) {
+                break;
+            }
+            pos = comma + 1;
+        }
+
+        if (validCount == 0) {
+            filterNone = true;
+            pixels = new int[raw.length];
+            pixelVersion++;
+            return;
+        }
+
+        int[] filtered = new int[raw.length];
+        for (int i = 0; i < raw.length; i++) {
+            int p = raw[i];
+            if (p != 0) {
+                int slot = mixHash(p) & mask;
+                while (true) {
+                    int k = table[slot];
+                    if (k == 0) {
+                        break;
+                    }
+                    if (k == p) {
+                        filtered[i] = p;
+                        break;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
+        }
+
+        filterNone = false;
+        pixels = filtered;
+        pixelVersion++;
+    }
+
+    private static int mixHash(int x) {
+        x ^= (x >>> 16);
+        x *= 0x85ebca6b;
+        return x ^ (x >>> 13);
     }
 
     private static boolean parseJsonFast(String json) {
@@ -240,8 +365,7 @@ public final class PaintZoomOverlay {
 
         width = w;
         height = h;
-        pixels = parsed;
-        pixelVersion++;
+        rawPixels = parsed;
         return true;
     }
 

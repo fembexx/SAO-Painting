@@ -1,5 +1,0 @@
-Manifest-Version: 1.0
-Main-Class: paintzoom.Launcher
-Agent-Class: paintzoom.PaintZoomAgent
-Can-Retransform-Classes: true
-
