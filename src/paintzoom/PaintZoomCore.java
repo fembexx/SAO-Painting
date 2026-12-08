@@ -55,6 +55,11 @@ public final class PaintZoomCore {
     private static final ClassDesc CD_ABS_TEX = ClassDesc.ofInternalName("net/minecraft/client/renderer/texture/AbstractTexture");
     private static final ClassDesc CD_TEX_MGR = ClassDesc.ofInternalName("net/minecraft/client/renderer/texture/TextureManager");
     private static final ClassDesc CD_MC = ClassDesc.ofInternalName("net/minecraft/client/Minecraft");
+    private static final String BLOCK_BEHAVIOUR_INTERNAL = "net/minecraft/world/level/block/state/BlockBehaviour";
+    private static final ClassDesc CD_RENDER_SHAPE = ClassDesc.ofInternalName("net/minecraft/world/level/block/RenderShape");
+    private static final ClassDesc CD_BLOCK_ENTITY_STATE = ClassDesc.ofInternalName("net/minecraft/client/renderer/blockentity/state/BlockEntityRenderState");
+    private static final ClassDesc CD_BLOCK_POS = ClassDesc.ofInternalName("net/minecraft/core/BlockPos");
+    private static final ClassDesc CD_CLIENT_LEVEL = ClassDesc.ofInternalName("net/minecraft/client/multiplayer/ClientLevel");
     private static final ClassDesc CD_ID = ClassDesc.ofInternalName("net/minecraft/resources/Identifier");
     private static final ClassDesc CD_PIPELINES = ClassDesc.ofInternalName("net/minecraft/client/renderer/RenderPipelines");
     private static final ClassDesc CD_PIPELINE = ClassDesc.ofInternalName("com/mojang/blaze3d/pipeline/RenderPipeline");
@@ -90,6 +95,12 @@ public final class PaintZoomCore {
                     }
                     if (resolved.screenInternal.equals(className)) {
                         return transformScreen(classfileBuffer, classFileFor(loader), resolved);
+                    }
+                    if (resolved.easelRendererInternal != null && resolved.easelRendererInternal.equals(className)) {
+                        return transformEaselRenderer(classfileBuffer, classFileFor(loader), resolved);
+                    }
+                    if (resolved.easelBlockInternal != null && BLOCK_BEHAVIOUR_INTERNAL.equals(className)) {
+                        return transformBlockBehaviour(classfileBuffer, classFileFor(loader), resolved);
                     }
                 } catch (Throwable ex) {
                     PaintZoomAgent.logError("Transform error for " + className, ex);
@@ -155,9 +166,15 @@ public final class PaintZoomCore {
         List<Class<?>> toRetransform = new ArrayList<>();
         String cameraDot = m.cameraInternal.replace('/', '.');
         String screenDot = m.screenInternal.replace('/', '.');
+        String easelDot = m.easelRendererInternal != null ? m.easelRendererInternal.replace('/', '.') : null;
+        String blockBehaviourDot = m.easelBlockInternal != null ? BLOCK_BEHAVIOUR_INTERNAL.replace('/', '.') : null;
         for (Class<?> cls : inst.getAllLoadedClasses()) {
             String name = cls.getName();
-            if ((cameraDot.equals(name) || screenDot.equals(name)) && inst.isModifiableClass(cls)) {
+            if ((cameraDot.equals(name)
+                    || screenDot.equals(name)
+                    || (easelDot != null && easelDot.equals(name))
+                    || (blockBehaviourDot != null && blockBehaviourDot.equals(name)))
+                    && inst.isModifiableClass(cls)) {
                 toRetransform.add(cls);
             }
         }
@@ -172,6 +189,179 @@ public final class PaintZoomCore {
                 .orElse(ClassHierarchyResolver.defaultResolver())
                 .cached();
         return ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+    }
+
+    public static byte[] transformBlockBehaviour(byte[] classBytes, ClassFile cf, PaintZoomMapper.Mappings m) {
+        if (m.cdEaselBlock == null) {
+            return null;
+        }
+        ClassModel cm = cf.parse(classBytes);
+        return cf.transformClass(cm, (classBuilder, classElement) -> {
+            if (!(classElement instanceof MethodModel mm)
+                    || !"getRenderShape".equals(mm.methodName().stringValue())
+                    || !"(Lnet/minecraft/world/level/block/state/BlockState;)Lnet/minecraft/world/level/block/RenderShape;"
+                            .equals(mm.methodTypeSymbol().descriptorString())) {
+                classBuilder.with(classElement);
+                return;
+            }
+            classBuilder.transformMethod(mm, MethodTransform.transformingCode(CodeTransform.ofStateful(() -> new CodeTransform() {
+                private boolean emitted = false;
+
+                @Override
+                public void accept(CodeBuilder code, CodeElement ce) {
+                    if (!emitted) {
+                        emitted = true;
+                        Label normal = code.newLabel();
+                        code.aload(0);
+                        code.instanceOf(m.cdEaselBlock);
+                        code.ifeq(normal);
+                        code.invokestatic(CD_OVERLAY, "isHideEasel", MethodTypeDesc.of(CD_boolean));
+                        code.ifeq(normal);
+                        code.invokestatic(m.cdCamera, m.camIsActiveMethod, MethodTypeDesc.of(CD_boolean));
+                        code.ifeq(normal);
+                        code.getstatic(CD_RENDER_SHAPE, "INVISIBLE", CD_RENDER_SHAPE);
+                        code.areturn();
+                        code.labelBinding(normal);
+                    }
+                    code.with(ce);
+                }
+            })));
+        });
+    }
+
+    public static byte[] transformEaselRenderer(byte[] classBytes, ClassFile cf, PaintZoomMapper.Mappings m) {
+        ClassModel cm = cf.parse(classBytes);
+        return cf.transformClass(cm, (classBuilder, classElement) -> {
+            if (!(classElement instanceof MethodModel mm)) {
+                classBuilder.with(classElement);
+                return;
+            }
+            boolean hasSubmit = false;
+            if (mm.code().isPresent()) {
+                for (CodeElement ce : mm.code().get()) {
+                    if (ce instanceof InvokeInstruction inv
+                            && "net/minecraft/client/renderer/SubmitNodeCollector".equals(inv.owner().asInternalName())
+                            && "submitBlockModel".equals(inv.name().stringValue())
+                            && "(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/rendertype/RenderType;Ljava/util/List;[IIII)V"
+                                    .equals(inv.typeSymbol().descriptorString())) {
+                        hasSubmit = true;
+                        break;
+                    }
+                }
+            }
+            if (!hasSubmit) {
+                classBuilder.with(mm);
+                return;
+            }
+            classBuilder.transformMethod(mm, MethodTransform.transformingCode(CodeTransform.ofStateful(() -> new CodeTransform() {
+                private boolean emittedEntry = false;
+
+                @Override
+                public void accept(CodeBuilder code, CodeElement ce) {
+                    if (!emittedEntry) {
+                        emittedEntry = true;
+                        int hiddenSlot = code.allocateLocal(TypeKind.INT);
+                        int lvlSlot = code.allocateLocal(TypeKind.REFERENCE);
+                        int posSlot = code.allocateLocal(TypeKind.REFERENCE);
+                        int sxSlot = code.allocateLocal(TypeKind.INT);
+                        int sySlot = code.allocateLocal(TypeKind.INT);
+                        int szSlot = code.allocateLocal(TypeKind.INT);
+                        int syTopSlot = code.allocateLocal(TypeKind.INT);
+                        Label skipDirty = code.newLabel();
+                        Label notHidden = code.newLabel();
+                        Label gotHidden = code.newLabel();
+
+                        code.invokestatic(CD_OVERLAY, "isHideEasel", MethodTypeDesc.of(CD_boolean));
+                        code.ifeq(notHidden);
+                        code.invokestatic(m.cdCamera, m.camIsActiveMethod, MethodTypeDesc.of(CD_boolean));
+                        code.goto_(gotHidden);
+                        code.labelBinding(notHidden);
+                        code.iconst_0();
+                        code.labelBinding(gotHidden);
+                        code.istore(hiddenSlot);
+
+                        code.iload(hiddenSlot);
+                        code.invokestatic(CD_OVERLAY, "consumeEaselHideChanged", MethodTypeDesc.of(CD_boolean, CD_boolean));
+                        code.ifeq(skipDirty);
+
+                        code.invokestatic(CD_MC, "getInstance", MethodTypeDesc.of(CD_MC));
+                        code.getfield(CD_MC, "level", CD_CLIENT_LEVEL);
+                        code.astore(lvlSlot);
+                        code.aload(lvlSlot);
+                        code.ifnull(skipDirty);
+
+                        code.aload(1);
+                        code.getfield(CD_BLOCK_ENTITY_STATE, "blockPos", CD_BLOCK_POS);
+                        code.astore(posSlot);
+                        code.aload(posSlot);
+                        code.ifnull(skipDirty);
+
+                        code.aload(posSlot);
+                        code.invokevirtual(CD_BLOCK_POS, "getX", MethodTypeDesc.of(CD_int));
+                        code.iconst_4();
+                        code.ishr();
+                        code.istore(sxSlot);
+
+                        code.aload(posSlot);
+                        code.invokevirtual(CD_BLOCK_POS, "getY", MethodTypeDesc.of(CD_int));
+                        code.dup();
+                        code.iconst_4();
+                        code.ishr();
+                        code.istore(sySlot);
+                        code.iconst_1();
+                        code.iadd();
+                        code.iconst_4();
+                        code.ishr();
+                        code.istore(syTopSlot);
+
+                        code.aload(posSlot);
+                        code.invokevirtual(CD_BLOCK_POS, "getZ", MethodTypeDesc.of(CD_int));
+                        code.iconst_4();
+                        code.ishr();
+                        code.istore(szSlot);
+
+                        code.aload(lvlSlot);
+                        code.iload(sxSlot);
+                        code.iload(sySlot);
+                        code.iload(szSlot);
+                        code.invokevirtual(CD_CLIENT_LEVEL, "setSectionDirtyWithNeighbors", MethodTypeDesc.of(CD_void, CD_int, CD_int, CD_int));
+
+                        code.iload(syTopSlot);
+                        code.iload(sySlot);
+                        code.if_icmpeq(skipDirty);
+                        code.aload(lvlSlot);
+                        code.iload(sxSlot);
+                        code.iload(syTopSlot);
+                        code.iload(szSlot);
+                        code.invokevirtual(CD_CLIENT_LEVEL, "setSectionDirtyWithNeighbors", MethodTypeDesc.of(CD_void, CD_int, CD_int, CD_int));
+
+                        code.labelBinding(skipDirty);
+                    }
+
+                    if (ce instanceof InvokeInstruction inv
+                            && "net/minecraft/client/renderer/SubmitNodeCollector".equals(inv.owner().asInternalName())
+                            && "submitBlockModel".equals(inv.name().stringValue())
+                            && "(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/rendertype/RenderType;Ljava/util/List;[IIII)V"
+                                    .equals(inv.typeSymbol().descriptorString())) {
+                        Label doDraw = code.newLabel();
+                        Label done = code.newLabel();
+                        code.invokestatic(CD_OVERLAY, "isHideEasel", MethodTypeDesc.of(CD_boolean));
+                        code.ifeq(doDraw);
+                        code.invokestatic(m.cdCamera, m.camIsActiveMethod, MethodTypeDesc.of(CD_boolean));
+                        code.ifeq(doDraw);
+                        for (int i = 0; i < 8; i++) {
+                            code.pop();
+                        }
+                        code.goto_(done);
+                        code.labelBinding(doDraw);
+                        code.with(inv);
+                        code.labelBinding(done);
+                    } else {
+                        code.with(ce);
+                    }
+                }
+            })));
+        });
     }
 
     public static byte[] transformCamera(byte[] classBytes, ClassFile cf, PaintZoomMapper.Mappings m) {
@@ -853,8 +1043,50 @@ public final class PaintZoomCore {
         code.iload(ohSlot);
         code.ifle(ret);
 
-        // Check if texture upload is needed
-        code.invokestatic(CD_OVERLAY, "getPixelVersion", MethodTypeDesc.of(CD_int));
+        // Check if texture upload is needed (including live canvas Color Check comparison)
+        int compSlot = code.allocateLocal(TypeKind.REFERENCE);
+        int docSlot = code.allocateLocal(TypeKind.REFERENCE);
+        int docColorsSlot = code.allocateLocal(TypeKind.REFERENCE);
+        int dwSlot = code.allocateLocal(TypeKind.INT);
+        int dhSlot = code.allocateLocal(TypeKind.INT);
+        Label hasDoc = code.newLabel();
+        Label gotDocDims = code.newLabel();
+
+        code.aload(0);
+        code.getfield(m.cdScreen, m.screenCompositeField, CD_int.arrayType());
+        code.astore(compSlot);
+
+        code.aload(0);
+        code.getfield(m.cdScreen, m.screenDocField, m.cdDoc);
+        code.astore(docSlot);
+        code.aload(docSlot);
+        code.ifnonnull(hasDoc);
+        code.aconst_null();
+        code.astore(docColorsSlot);
+        code.iconst_0();
+        code.istore(dwSlot);
+        code.iconst_0();
+        code.istore(dhSlot);
+        code.goto_(gotDocDims);
+
+        code.labelBinding(hasDoc);
+        code.aload(docSlot);
+        code.invokevirtual(m.cdDoc, "colors", MethodTypeDesc.of(CD_int.arrayType()));
+        code.astore(docColorsSlot);
+        code.aload(docSlot);
+        code.invokevirtual(m.cdDoc, "width", MethodTypeDesc.of(CD_int));
+        code.istore(dwSlot);
+        code.aload(docSlot);
+        code.invokevirtual(m.cdDoc, "height", MethodTypeDesc.of(CD_int));
+        code.istore(dhSlot);
+
+        code.labelBinding(gotDocDims);
+        code.aload(compSlot);
+        code.aload(docColorsSlot);
+        code.iload(dwSlot);
+        code.iload(dhSlot);
+        code.invokestatic(CD_OVERLAY, "updateRenderPixels",
+                MethodTypeDesc.of(CD_int, CD_int.arrayType(), CD_int.arrayType(), CD_int, CD_int));
         code.istore(verSlot);
 
         Label needUpload = code.newLabel();
@@ -867,7 +1099,7 @@ public final class PaintZoomCore {
         code.ifnonnull(textureReady);
 
         code.labelBinding(needUpload);
-        code.invokestatic(CD_OVERLAY, "getPixels", MethodTypeDesc.of(CD_int.arrayType()));
+        code.invokestatic(CD_OVERLAY, "getRenderPixels", MethodTypeDesc.of(CD_int.arrayType()));
         code.astore(pxSlot);
         code.aload(pxSlot);
         code.ifnull(ret);

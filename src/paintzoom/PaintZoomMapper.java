@@ -11,6 +11,7 @@ import java.lang.classfile.Opcode;
 import java.lang.classfile.instruction.ConstantInstruction;
 import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
+import java.lang.classfile.instruction.NewObjectInstruction;
 import java.lang.classfile.instruction.TypeCheckInstruction;
 import java.lang.constant.ClassDesc;
 import java.lang.instrument.Instrumentation;
@@ -42,6 +43,8 @@ public final class PaintZoomMapper {
     public static final class Mappings {
         public final String cameraInternal;
         public final String screenInternal;
+        public final String easelRendererInternal;
+        public final String easelBlockInternal;
 
         public final ClassDesc cdCamera;
         public final ClassDesc cdCanvasPos;
@@ -50,6 +53,8 @@ public final class PaintZoomMapper {
         public final ClassDesc cdScreen;
         public final ClassDesc cdTextbox;
         public final ClassDesc cdDoc;
+        public final ClassDesc cdEaselRenderer;
+        public final ClassDesc cdEaselBlock;
 
         public final String camFovField;
         public final String camEnterMethod;
@@ -83,6 +88,8 @@ public final class PaintZoomMapper {
         public Mappings(
                 String cameraInternal,
                 String screenInternal,
+                String easelRendererInternal,
+                String easelBlockInternal,
                 ClassDesc cdCamera,
                 ClassDesc cdCanvasPos,
                 ClassDesc cdScreenProj,
@@ -90,6 +97,8 @@ public final class PaintZoomMapper {
                 ClassDesc cdScreen,
                 ClassDesc cdTextbox,
                 ClassDesc cdDoc,
+                ClassDesc cdEaselRenderer,
+                ClassDesc cdEaselBlock,
                 String camFovField,
                 String camEnterMethod,
                 String camExitMethod,
@@ -116,6 +125,8 @@ public final class PaintZoomMapper {
                 String screenDrawButtonMethod) {
             this.cameraInternal = cameraInternal;
             this.screenInternal = screenInternal;
+            this.easelRendererInternal = easelRendererInternal;
+            this.easelBlockInternal = easelBlockInternal;
             this.cdCamera = cdCamera;
             this.cdCanvasPos = cdCanvasPos;
             this.cdScreenProj = cdScreenProj;
@@ -123,6 +134,8 @@ public final class PaintZoomMapper {
             this.cdScreen = cdScreen;
             this.cdTextbox = cdTextbox;
             this.cdDoc = cdDoc;
+            this.cdEaselRenderer = cdEaselRenderer;
+            this.cdEaselBlock = cdEaselBlock;
             this.camFovField = camFovField;
             this.camEnterMethod = camEnterMethod;
             this.camExitMethod = camExitMethod;
@@ -152,6 +165,8 @@ public final class PaintZoomMapper {
         public String toSummaryString() {
             return "camera=" + cameraInternal
                     + " screen=" + screenInternal
+                    + " easelRenderer=" + easelRendererInternal
+                    + " easelBlock=" + easelBlockInternal
                     + " frameSize=" + cdFrameSize.displayName()
                     + " doc=" + cdDoc.displayName()
                     + " textbox=" + cdTextbox.displayName()
@@ -251,7 +266,7 @@ public final class PaintZoomMapper {
             throw new IllegalStateException("Could not locate SAO painting camera controller class");
         }
 
-        return resolveFromCameraModel(cf, camModel, reader);
+        return resolveFromCameraModel(cf, camModel, classResources, reader);
     }
 
     private static boolean isCameraController(ClassModel cm) {
@@ -277,6 +292,7 @@ public final class PaintZoomMapper {
     private static Mappings resolveFromCameraModel(
             ClassFile cf,
             ClassModel camModel,
+            List<String> classResources,
             Function<String, byte[]> reader) throws Exception {
         String cameraInternal = camModel.thisClass().asInternalName();
         ClassDesc cdCamera = ClassDesc.ofInternalName(cameraInternal);
@@ -522,9 +538,17 @@ public final class PaintZoomMapper {
         requireNonNull(screenCompositeField, "screenCompositeField");
         requireNonNull(screenSelectedColorField, "screenSelectedColorField");
 
+        String docDesc = cdDoc.descriptorString();
+        String easelRendererInternal = findEaselRenderer(cf, classResources, reader, docDesc);
+        ClassDesc cdEaselRenderer = easelRendererInternal != null ? ClassDesc.ofInternalName(easelRendererInternal) : null;
+        String easelBlockInternal = findEaselBlock(cf, classResources, reader, easelRendererInternal);
+        ClassDesc cdEaselBlock = easelBlockInternal != null ? ClassDesc.ofInternalName(easelBlockInternal) : null;
+
         return new Mappings(
                 cameraInternal,
                 screenInternal,
+                easelRendererInternal,
+                easelBlockInternal,
                 cdCamera,
                 cdCanvasPos,
                 cdScreenProj,
@@ -532,6 +556,8 @@ public final class PaintZoomMapper {
                 cdScreen,
                 cdTextbox,
                 cdDoc,
+                cdEaselRenderer,
+                cdEaselBlock,
                 camFovField,
                 camEnterMethod,
                 camExitMethod,
@@ -556,6 +582,114 @@ public final class PaintZoomMapper {
                 screenUpdateHoverMethod,
                 screenCellAtMethod,
                 screenDrawButtonMethod);
+    }
+
+    private static String findEaselRenderer(
+            ClassFile cf,
+            List<String> classResources,
+            Function<String, byte[]> reader,
+            String docDesc) {
+        if (classResources == null || docDesc == null) {
+            return null;
+        }
+        for (String res : classResources) {
+            if (res.contains("$")) {
+                continue;
+            }
+            byte[] bytes = reader.apply(res);
+            if (bytes == null) {
+                continue;
+            }
+            ClassModel cm = cf.parse(bytes);
+            if (isEaselRenderer(cm, docDesc)) {
+                return cm.thisClass().asInternalName();
+            }
+        }
+        return null;
+    }
+
+    private static String findEaselBlock(
+            ClassFile cf,
+            List<String> classResources,
+            Function<String, byte[]> reader,
+            String easelRendererInternal) {
+        if (classResources == null || easelRendererInternal == null) {
+            return null;
+        }
+        byte[] berBytes = reader.apply(easelRendererInternal + ".class");
+        if (berBytes == null) {
+            return null;
+        }
+        ClassModel berModel = cf.parse(berBytes);
+        String easelBeInternal = null;
+        for (MethodModel mm : berModel.methods()) {
+            String desc = mm.methodTypeSymbol().descriptorString();
+            if (desc.startsWith("(L") && desc.endsWith(";)Lnet/minecraft/world/phys/AABB;")) {
+                easelBeInternal = desc.substring(2, desc.indexOf(';'));
+                break;
+            }
+        }
+        if (easelBeInternal == null) {
+            return null;
+        }
+        String newBeDesc = "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)Lnet/minecraft/world/level/block/entity/BlockEntity;";
+        for (String res : classResources) {
+            if (res.contains("$")) {
+                continue;
+            }
+            byte[] bytes = reader.apply(res);
+            if (bytes == null) {
+                continue;
+            }
+            ClassModel cm = cf.parse(bytes);
+            for (MethodModel mm : cm.methods()) {
+                if ("newBlockEntity".equals(mm.methodName().stringValue())
+                        && newBeDesc.equals(mm.methodTypeSymbol().descriptorString())
+                        && mm.code().isPresent()) {
+                    for (CodeElement ce : mm.code().get()) {
+                        if (ce instanceof NewObjectInstruction noi
+                                && easelBeInternal.equals(noi.className().asInternalName())) {
+                            return cm.thisClass().asInternalName();
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean isEaselRenderer(ClassModel cm, String docDesc) {
+        boolean implementsBer = cm.interfaces().stream()
+                .anyMatch(i -> "net/minecraft/client/renderer/blockentity/BlockEntityRenderer".equals(i.asInternalName()));
+        if (!implementsBer) {
+            return false;
+        }
+        boolean hasStandaloneKeyField = cm.fields().stream()
+                .anyMatch(f -> "Lnet/neoforged/neoforge/client/model/standalone/StandaloneModelKey;"
+                        .equals(f.fieldTypeSymbol().descriptorString()));
+        if (!hasStandaloneKeyField) {
+            return false;
+        }
+        boolean hasSubmitBlockModel = false;
+        boolean referencesDoc = false;
+        for (MethodModel mm : cm.methods()) {
+            if (mm.methodTypeSymbol().descriptorString().contains(docDesc)) {
+                referencesDoc = true;
+            }
+            if (mm.code().isPresent()) {
+                for (CodeElement ce : mm.code().get()) {
+                    if (ce instanceof InvokeInstruction inv
+                            && "net/minecraft/client/renderer/SubmitNodeCollector".equals(inv.owner().asInternalName())
+                            && "submitBlockModel".equals(inv.name().stringValue())) {
+                        hasSubmitBlockModel = true;
+                    } else if (ce instanceof FieldInstruction fi
+                            && fi.typeSymbol().descriptorString().equals(docDesc)) {
+                        referencesDoc = true;
+                    }
+                }
+            }
+        }
+        return hasSubmitBlockModel && referencesDoc;
     }
 
     private static void requireNonNull(Object val, String label) {

@@ -14,20 +14,26 @@ import javax.swing.JComboBox;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JList;
+import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 import javax.swing.JSlider;
+import javax.swing.JTextField;
 import javax.swing.ListCellRenderer;
 import javax.swing.ListSelectionModel;
 import javax.swing.ScrollPaneConstants;
 import javax.swing.SwingUtilities;
+import javax.swing.Timer;
 import javax.swing.UIManager;
 import javax.swing.WindowConstants;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
 import java.awt.BasicStroke;
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Component;
 import java.awt.Cursor;
+import java.awt.Desktop;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
@@ -45,10 +51,15 @@ import java.awt.event.WindowEvent;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.InputStreamReader;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
@@ -61,10 +72,16 @@ import java.util.regex.Pattern;
 
 public final class Main {
 
+    private static final String APP_VERSION = "0.5.0";
+    private static final String RELEASES_API_URL = "https://api.github.com/repos/fembexx/SAO-Painting/releases/latest";
+    private static final String RELEASES_PAGE_URL = "https://github.com/fembexx/SAO-Painting/releases";
+
     private static final Path OVERLAY_FILE = Path.of(System.getProperty("java.io.tmpdir"), "paintzoom-overlay.json");
     private static final Path OVERLAY_TMP_FILE = Path.of(System.getProperty("java.io.tmpdir"), "paintzoom-overlay.json.tmp");
     private static final Path CONFIG_FILE = Path.of(System.getProperty("java.io.tmpdir"), "paintzoom-overlay-cfg.txt");
     private static final Path CONFIG_TMP_FILE = Path.of(System.getProperty("java.io.tmpdir"), "paintzoom-overlay-cfg.txt.tmp");
+    private static final Path PROGRESS_FILE = Path.of(System.getProperty("java.io.tmpdir"), "paintzoom-progress.txt");
+    private static final Path PROGRESS_TMP_FILE = Path.of(System.getProperty("java.io.tmpdir"), "paintzoom-progress.txt.tmp");
     private static final Pattern INT_W = Pattern.compile("\"w\"\\s*:\\s*(\\d+)");
     private static final Pattern INT_H = Pattern.compile("\"h\"\\s*:\\s*(\\d+)");
     private static final Pattern PIXELS_ARR = Pattern.compile("\"pixels\"\\s*:\\s*\\[");
@@ -72,8 +89,11 @@ public final class Main {
     private static final Pattern PALETTE_ENTRY = Pattern.compile("\"#([0-9a-fA-F]{6})\"\\s*:\\s*\\{([^}]*)\\}");
     private static final Pattern JSON_NAME = Pattern.compile("\"name\"\\s*:\\s*\"([^\"]*)\"");
     private static final Pattern JSON_RECIPE = Pattern.compile("\"recipe\"\\s*:\\s*\"([^\"]*)\"");
+    private static final Pattern GH_TAG = Pattern.compile("\"tag_name\"\\s*:\\s*\"([^\"]+)\"");
+    private static final Pattern GH_URL = Pattern.compile("\"html_url\"\\s*:\\s*\"(https://github\\.com/[^\"]+/releases/[^\"]+)\"");
 
     private static final Font FONT_TITLE = new Font("Segoe UI", Font.BOLD, 18);
+    private static final Font FONT_SECTION = new Font("Segoe UI", Font.BOLD, 10);
     private static final Font FONT_STATUS = new Font("Segoe UI", Font.BOLD, 13);
     private static final Font FONT_UI = new Font("Segoe UI", Font.PLAIN, 12);
     private static final Font FONT_UI_BOLD = new Font("Segoe UI", Font.BOLD, 12);
@@ -87,6 +107,8 @@ public final class Main {
     private static volatile boolean cfgEnabled = true;
     private static volatile int cfgOpacity = 45;
     private static volatile String cfgFilter = "all";
+    private static volatile boolean cfgHideEasel = true;
+    private static volatile boolean cfgColorCheck = false;
     private static volatile boolean cfgWriterRunning = false;
 
     private static final int[] SAO_DYE_ARGB = {
@@ -118,17 +140,30 @@ public final class Main {
 
     public static final class ColorEntry {
         public final int rgb;
-        public final String displayLabel;
+        public final String baseLabel;
         public final String hex;
         public final int count;
+        public int remaining;
         public boolean selected;
 
-        public ColorEntry(int rgb, String displayLabel, String hex, int count, boolean selected) {
+        public ColorEntry(int rgb, String baseLabel, String hex, int count, boolean selected) {
             this.rgb = rgb;
-            this.displayLabel = displayLabel;
+            this.baseLabel = baseLabel;
             this.hex = hex;
             this.count = count;
+            this.remaining = count;
             this.selected = selected;
+        }
+
+        public String displayLabel() {
+            return baseLabel + "  —  " + remaining + " left / " + count + " px" + (remaining == 0 ? " ✓" : "");
+        }
+
+        public boolean matchesSearch(String queryLower) {
+            if (queryLower == null || queryLower.isEmpty()) {
+                return true;
+            }
+            return baseLabel.toLowerCase().contains(queryLower) || hex.toLowerCase().contains(queryLower);
         }
     }
 
@@ -182,40 +217,72 @@ public final class Main {
         } catch (Exception ignored) {
         }
 
-        Color bg = new Color(18, 22, 32);
-        Color card = new Color(27, 33, 48);
-        Color text = new Color(230, 236, 248);
-        Color muted = new Color(150, 162, 185);
+        Color bg = new Color(11, 17, 32);
+        Color card = new Color(19, 28, 46);
+        Color cardBorder = new Color(35, 50, 77);
+        Color text = new Color(236, 242, 252);
+        Color muted = new Color(148, 163, 184);
         Color accent = new Color(56, 189, 248);
         Color danger = new Color(239, 68, 68);
-        Color neutral = new Color(51, 65, 85);
+        Color neutral = new Color(41, 53, 74);
         Color okColor = new Color(74, 222, 128);
         Color warnColor = new Color(251, 191, 36);
 
-        JFrame frame = new JFrame("PaintingZoom — SAO Painting Helper");
+        JFrame frame = new JFrame("PaintingZoom — SAO Painting Helper v" + APP_VERSION);
         frame.setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
         frame.setResizable(true);
-        frame.setMinimumSize(new Dimension(450, 490));
+        frame.setMinimumSize(new Dimension(520, 600));
 
         JPanel root = new JPanel(new BorderLayout(10, 10));
         root.setBackground(bg);
         root.setBorder(BorderFactory.createEmptyBorder(14, 16, 14, 16));
 
-        JPanel header = new JPanel();
-        header.setLayout(new BoxLayout(header, BoxLayout.Y_AXIS));
+        JPanel header = new JPanel(new BorderLayout(10, 0));
         header.setBackground(bg);
+
+        JPanel headerLeft = new JPanel();
+        headerLeft.setLayout(new BoxLayout(headerLeft, BoxLayout.Y_AXIS));
+        headerLeft.setBackground(bg);
+
+        JPanel titleRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
+        titleRow.setBackground(bg);
+        titleRow.setAlignmentX(0f);
 
         JLabel titleLabel = new JLabel("PaintingZoom");
         titleLabel.setFont(FONT_TITLE);
         titleLabel.setForeground(text);
 
-        JLabel subtitleLabel = new JLabel("Auto-uninjects when this window closes");
+        JLabel versionPill = new JLabel(" v" + APP_VERSION + " ");
+        versionPill.setFont(FONT_HINT);
+        versionPill.setForeground(accent);
+        versionPill.setOpaque(true);
+        versionPill.setBackground(new Color(22, 42, 68));
+        versionPill.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(new Color(45, 95, 138)),
+                BorderFactory.createEmptyBorder(1, 5, 1, 5)));
+
+        titleRow.add(titleLabel);
+        titleRow.add(versionPill);
+
+        JLabel subtitleLabel = new JLabel("SAO Painting Helper • Auto-uninjects on close");
         subtitleLabel.setFont(FONT_UI);
         subtitleLabel.setForeground(muted);
 
-        header.add(titleLabel);
-        header.add(Box.createVerticalStrut(2));
-        header.add(subtitleLabel);
+        headerLeft.add(titleRow);
+        headerLeft.add(Box.createVerticalStrut(3));
+        headerLeft.add(subtitleLabel);
+
+        JButton updateBannerBtn = styleButton(new JButton("Update available"), warnColor, new Color(17, 24, 39));
+        updateBannerBtn.setFont(FONT_HINT);
+        updateBannerBtn.setBorder(BorderFactory.createEmptyBorder(5, 10, 5, 10));
+        updateBannerBtn.setVisible(false);
+
+        JPanel headerRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 0, 2));
+        headerRight.setBackground(bg);
+        headerRight.add(updateBannerBtn);
+
+        header.add(headerLeft, BorderLayout.CENTER);
+        header.add(headerRight, BorderLayout.EAST);
 
         JPanel centerStack = new JPanel(new BorderLayout(0, 10));
         centerStack.setBackground(bg);
@@ -225,8 +292,10 @@ public final class Main {
         statusCard.setBackground(card);
         statusCard.setAlignmentX(0f);
         statusCard.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(new Color(45, 55, 78)),
+                BorderFactory.createLineBorder(cardBorder),
                 BorderFactory.createEmptyBorder(10, 12, 10, 12)));
+
+        JLabel connSectionLabel = makeSectionHeader("CONNECTION", muted);
 
         JLabel statusLabel = new JLabel("Status: Ready");
         statusLabel.setFont(FONT_STATUS);
@@ -239,36 +308,62 @@ public final class Main {
         DefaultComboBoxModel<ProcessEntry> procModel = new DefaultComboBoxModel<>();
         JComboBox<ProcessEntry> procCombo = new JComboBox<>(procModel);
         procCombo.setFont(FONT_UI);
-        procCombo.setPreferredSize(new Dimension(280, 26));
+        procCombo.setPreferredSize(new Dimension(280, 28));
 
         JButton refreshBtn = styleButton(new JButton("Refresh"), neutral, text);
-        refreshBtn.setBorder(BorderFactory.createEmptyBorder(5, 10, 5, 10));
+        refreshBtn.setBorder(BorderFactory.createEmptyBorder(5, 11, 5, 11));
 
         procRow.add(procCombo, BorderLayout.CENTER);
         procRow.add(refreshBtn, BorderLayout.EAST);
 
-        JLabel infoLabel = new JLabel("<html><body style='width:360px;color:#96A2B9;margin-top:4px'>"
-                + "• <b>+ / -</b> or <b>Scroll Wheel</b>: zoom toward mouse cursor<br>"
-                + "• <b>Right-Click + Drag</b>: pan around canvas (tap to sample color)<br>"
-                + "• <b>Grid: OFF/ON</b> button: pixel-art grid overlay"
+        JPanel statusToggles = new JPanel(new FlowLayout(FlowLayout.LEFT, 12, 0));
+        statusToggles.setBackground(card);
+        statusToggles.setAlignmentX(0f);
+
+        JCheckBox hideEaselCheck = new JCheckBox("Hide Easel Wood (while painting)", true);
+        hideEaselCheck.setBackground(card);
+        hideEaselCheck.setForeground(text);
+        hideEaselCheck.setFocusPainted(false);
+        hideEaselCheck.setFont(FONT_UI);
+
+        JCheckBox alwaysOnTopCheck = new JCheckBox("Always on Top", false);
+        alwaysOnTopCheck.setBackground(card);
+        alwaysOnTopCheck.setForeground(text);
+        alwaysOnTopCheck.setFocusPainted(false);
+        alwaysOnTopCheck.setFont(FONT_UI);
+        alwaysOnTopCheck.addActionListener(e -> frame.setAlwaysOnTop(alwaysOnTopCheck.isSelected()));
+
+        statusToggles.add(hideEaselCheck);
+        statusToggles.add(alwaysOnTopCheck);
+
+        JLabel infoLabel = new JLabel("<html><body style='width:400px;color:#94A3B8;margin-top:4px'>"
+                + "• <b>+ / -</b> or <b>Scroll Wheel</b>: zoom toward cursor<br>"
+                + "• <b>Right-Click + Drag</b>: pan canvas (tap to sample color)<br>"
+                + "• <b>Grid: OFF/ON</b> button: pixel-art grid"
                 + "</body></html>");
         infoLabel.setFont(FONT_UI);
 
+        statusCard.add(connSectionLabel);
+        statusCard.add(Box.createVerticalStrut(4));
         statusCard.add(statusLabel);
         statusCard.add(Box.createVerticalStrut(6));
         statusCard.add(procRow);
         statusCard.add(Box.createVerticalStrut(6));
+        statusCard.add(statusToggles);
+        statusCard.add(Box.createVerticalStrut(4));
         statusCard.add(infoLabel);
 
         JPanel overlayCard = new JPanel(new BorderLayout(0, 8));
         overlayCard.setBackground(card);
         overlayCard.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(new Color(45, 55, 78)),
+                BorderFactory.createLineBorder(cardBorder),
                 BorderFactory.createEmptyBorder(10, 12, 10, 12)));
 
         JPanel overlayHeaderStack = new JPanel();
         overlayHeaderStack.setLayout(new BoxLayout(overlayHeaderStack, BoxLayout.Y_AXIS));
         overlayHeaderStack.setBackground(card);
+
+        JLabel overlaySectionLabel = makeSectionHeader("IMAGE OVERLAY", muted);
 
         JPanel overlayTop = new JPanel(new BorderLayout(8, 0));
         overlayTop.setBackground(card);
@@ -280,10 +375,10 @@ public final class Main {
 
         JPanel overlayBtns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
         overlayBtns.setBackground(card);
-        JButton pasteBtn = styleButton(new JButton("Paste JSON"), accent, new Color(12, 18, 28));
+        JButton pasteBtn = styleButton(new JButton("Paste JSON"), accent, new Color(11, 17, 32));
         JButton clearBtn = styleButton(new JButton("Clear"), neutral, text);
-        pasteBtn.setBorder(BorderFactory.createEmptyBorder(5, 10, 5, 10));
-        clearBtn.setBorder(BorderFactory.createEmptyBorder(5, 10, 5, 10));
+        pasteBtn.setBorder(BorderFactory.createEmptyBorder(5, 11, 5, 11));
+        clearBtn.setBorder(BorderFactory.createEmptyBorder(5, 11, 5, 11));
         overlayBtns.add(clearBtn);
         overlayBtns.add(pasteBtn);
 
@@ -294,11 +389,24 @@ public final class Main {
         overlayControls.setBackground(card);
         overlayControls.setAlignmentX(0f);
 
+        JPanel overlayToggles = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
+        overlayToggles.setBackground(card);
+
         JCheckBox showOverlayCheck = new JCheckBox("Show Overlay", true);
         showOverlayCheck.setBackground(card);
         showOverlayCheck.setForeground(text);
         showOverlayCheck.setFocusPainted(false);
         showOverlayCheck.setFont(FONT_UI);
+
+        JCheckBox colorCheckBox = new JCheckBox("Color Check", false);
+        colorCheckBox.setBackground(card);
+        colorCheckBox.setForeground(text);
+        colorCheckBox.setFocusPainted(false);
+        colorCheckBox.setFont(FONT_UI);
+        colorCheckBox.setToolTipText("Clear = right color  •  Yellow = close  •  Red = wrong color");
+
+        overlayToggles.add(showOverlayCheck);
+        overlayToggles.add(colorCheckBox);
 
         JPanel opacityRow = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
         opacityRow.setBackground(card);
@@ -311,7 +419,7 @@ public final class Main {
         opacityRow.add(opacityValLabel);
         opacityRow.add(opacitySlider);
 
-        overlayControls.add(showOverlayCheck, BorderLayout.WEST);
+        overlayControls.add(overlayToggles, BorderLayout.WEST);
         overlayControls.add(opacityRow, BorderLayout.EAST);
 
         JPanel colorHeaderRow = new JPanel(new BorderLayout(6, 0));
@@ -322,7 +430,12 @@ public final class Main {
         colorStatsLabel.setForeground(text);
         colorStatsLabel.setFont(FONT_UI_BOLD);
 
+        JLabel progressStatsLabel = new JLabel("");
+        progressStatsLabel.setForeground(okColor);
+        progressStatsLabel.setFont(FONT_UI_BOLD);
+
         colorHeaderRow.add(colorStatsLabel, BorderLayout.WEST);
+        colorHeaderRow.add(progressStatsLabel, BorderLayout.EAST);
 
         JPanel colorActionRow = new JPanel(new BorderLayout(6, 0));
         colorActionRow.setBackground(card);
@@ -356,6 +469,29 @@ public final class Main {
         colorActionRow.add(colorHintLabel, BorderLayout.WEST);
         colorActionRow.add(colorActionBtns, BorderLayout.EAST);
 
+        JPanel searchRow = new JPanel(new BorderLayout(6, 0));
+        searchRow.setBackground(card);
+        searchRow.setAlignmentX(0f);
+
+        JLabel searchLabel = new JLabel("Search:");
+        searchLabel.setForeground(muted);
+        searchLabel.setFont(FONT_UI);
+
+        JTextField searchField = new JTextField();
+        searchField.setBackground(new Color(15, 23, 42));
+        searchField.setForeground(text);
+        searchField.setCaretColor(accent);
+        searchField.setFont(FONT_UI);
+        searchField.setToolTipText("Filter colors by name, recipe, or hex");
+        searchField.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(new Color(45, 58, 84)),
+                BorderFactory.createEmptyBorder(4, 8, 4, 8)));
+
+        searchRow.add(searchLabel, BorderLayout.WEST);
+        searchRow.add(searchField, BorderLayout.CENTER);
+
+        overlayHeaderStack.add(overlaySectionLabel);
+        overlayHeaderStack.add(Box.createVerticalStrut(4));
         overlayHeaderStack.add(overlayTop);
         overlayHeaderStack.add(Box.createVerticalStrut(6));
         overlayHeaderStack.add(overlayControls);
@@ -363,7 +499,10 @@ public final class Main {
         overlayHeaderStack.add(colorHeaderRow);
         overlayHeaderStack.add(Box.createVerticalStrut(4));
         overlayHeaderStack.add(colorActionRow);
+        overlayHeaderStack.add(Box.createVerticalStrut(6));
+        overlayHeaderStack.add(searchRow);
 
+        List<ColorEntry> allColorEntries = new ArrayList<>();
         DefaultListModel<ColorEntry> colorModel = new DefaultListModel<>();
         JList<ColorEntry> colorList = new JList<>(colorModel);
         colorList.setBackground(new Color(18, 22, 32));
@@ -371,14 +510,14 @@ public final class Main {
         colorList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         colorList.setCellRenderer(new ColorCellRenderer(new Color(18, 22, 32), new Color(32, 41, 60), accent, text, muted));
         colorList.setFixedCellWidth(200);
-        colorList.setFixedCellHeight(26);
+        colorList.setFixedCellHeight(28);
 
         JScrollPane colorScroll = new JScrollPane(colorList);
         colorScroll.setBorder(BorderFactory.createLineBorder(new Color(45, 55, 78)));
         colorScroll.setVerticalScrollBarPolicy(ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED);
         colorScroll.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
         colorScroll.getVerticalScrollBar().setUnitIncrement(16);
-        colorScroll.setPreferredSize(new Dimension(400, 185));
+        colorScroll.setPreferredSize(new Dimension(520, 310));
 
         overlayCard.add(overlayHeaderStack, BorderLayout.NORTH);
         overlayCard.add(colorScroll, BorderLayout.CENTER);
@@ -389,11 +528,8 @@ public final class Main {
         JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
         buttons.setBackground(bg);
 
-        JButton injectBtn = styleButton(new JButton("Inject / Reload"), accent, new Color(12, 18, 28));
-        JButton uninjectBtn = styleButton(new JButton("Uninject"), danger, Color.WHITE);
-        uninjectBtn.setEnabled(false);
+        JButton injectBtn = styleButton(new JButton("Inject"), accent, new Color(12, 18, 28));
 
-        buttons.add(uninjectBtn);
         buttons.add(injectBtn);
 
         root.add(header, BorderLayout.NORTH);
@@ -401,15 +537,31 @@ public final class Main {
         root.add(buttons, BorderLayout.SOUTH);
 
         frame.setContentPane(root);
-        frame.setPreferredSize(new Dimension(540, 600));
+        frame.setPreferredSize(new Dimension(590, 720));
         frame.pack();
         frame.setLocationRelativeTo(null);
 
+        long[] lastProgressMtime = { -1L };
+
+        Runnable rebuildFilteredModel = () -> {
+            String q = searchField.getText() != null ? searchField.getText().trim().toLowerCase() : "";
+            colorModel.clear();
+            for (ColorEntry entry : allColorEntries) {
+                if (entry.matchesSearch(q)) {
+                    colorModel.addElement(entry);
+                }
+            }
+            if (!colorModel.isEmpty()) {
+                colorList.setSelectedIndex(0);
+                colorList.ensureIndexIsVisible(0);
+            }
+        };
+
         Runnable syncColorSummaryAndConfig = () -> {
-            int total = colorModel.size();
+            int total = allColorEntries.size();
             int selCount = 0;
             for (int i = 0; i < total; i++) {
-                if (colorModel.getElementAt(i).selected) {
+                if (allColorEntries.get(i).selected) {
                     selCount++;
                 }
             }
@@ -427,9 +579,31 @@ public final class Main {
             if (!hasOverlay) {
                 return;
             }
-            String filterSpec = buildFilterSpec(colorModel.size(), colorModel::getElementAt);
-            scheduleConfigWrite(showOverlayCheck.isSelected(), opacitySlider.getValue(), filterSpec);
+            String filterSpec = buildFilterSpec(allColorEntries.size(), allColorEntries::get);
+            scheduleConfigWrite(
+                    showOverlayCheck.isSelected(),
+                    opacitySlider.getValue(),
+                    filterSpec,
+                    hideEaselCheck.isSelected(),
+                    colorCheckBox.isSelected());
         };
+
+        searchField.getDocument().addDocumentListener(new DocumentListener() {
+            @Override
+            public void insertUpdate(DocumentEvent e) {
+                rebuildFilteredModel.run();
+            }
+
+            @Override
+            public void removeUpdate(DocumentEvent e) {
+                rebuildFilteredModel.run();
+            }
+
+            @Override
+            public void changedUpdate(DocumentEvent e) {
+                rebuildFilteredModel.run();
+            }
+        });
 
         colorList.addMouseListener(new MouseAdapter() {
             @Override
@@ -446,8 +620,8 @@ public final class Main {
                 if (e.getX() <= 26 || e.isControlDown() || e.isShiftDown()) {
                     clicked.selected = !clicked.selected;
                 } else {
-                    for (int i = 0; i < colorModel.size(); i++) {
-                        colorModel.getElementAt(i).selected = (i == idx);
+                    for (ColorEntry entry : allColorEntries) {
+                        entry.selected = (entry == clicked);
                     }
                 }
                 colorList.repaint();
@@ -456,38 +630,39 @@ public final class Main {
         });
 
         showAllColorsBtn.addActionListener(e -> {
-            for (int i = 0; i < colorModel.size(); i++) {
-                colorModel.getElementAt(i).selected = true;
+            for (ColorEntry entry : allColorEntries) {
+                entry.selected = true;
             }
             colorList.repaint();
             syncColorSummaryAndConfig.run();
         });
 
         noneColorsBtn.addActionListener(e -> {
-            for (int i = 0; i < colorModel.size(); i++) {
-                colorModel.getElementAt(i).selected = false;
+            for (ColorEntry entry : allColorEntries) {
+                entry.selected = false;
             }
             colorList.repaint();
             syncColorSummaryAndConfig.run();
         });
 
         java.util.function.IntConsumer stepSoloColor = (delta) -> {
-            int total = colorModel.size();
-            if (total == 0) {
+            int visTotal = colorModel.size();
+            if (visTotal == 0) {
                 return;
             }
             int current = -1;
-            for (int i = 0; i < total; i++) {
+            for (int i = 0; i < visTotal; i++) {
                 if (colorModel.getElementAt(i).selected) {
                     current = i;
                     break;
                 }
             }
             int next = (current < 0)
-                    ? (delta >= 0 ? 0 : total - 1)
-                    : (current + delta + total) % total;
-            for (int i = 0; i < total; i++) {
-                colorModel.getElementAt(i).selected = (i == next);
+                    ? (delta >= 0 ? 0 : visTotal - 1)
+                    : (current + delta + visTotal) % visTotal;
+            ColorEntry targetEntry = colorModel.getElementAt(next);
+            for (ColorEntry entry : allColorEntries) {
+                entry.selected = (entry == targetEntry);
             }
             colorList.setSelectedIndex(next);
             colorList.ensureIndexIsVisible(next);
@@ -535,17 +710,19 @@ public final class Main {
 
                     writeFileAtomic(OVERLAY_TMP_FILE, OVERLAY_FILE, textJson);
                     hasOverlay = true;
-                    scheduleConfigWrite(true, opacityNow, initialFilter);
+                    lastProgressMtime[0] = -1L;
+                    scheduleConfigWrite(true, opacityNow, initialFilter, hideEaselCheck.isSelected(), colorCheckBox.isSelected());
                     SwingUtilities.invokeLater(() -> {
                         showOverlayCheck.setSelected(true);
-                        colorModel.clear();
+                        searchField.setText("");
+                        allColorEntries.clear();
+                        allColorEntries.addAll(extracted);
+                        int initTotal = 0;
                         for (ColorEntry entry : extracted) {
-                            colorModel.addElement(entry);
+                            initTotal += entry.count;
                         }
-                        if (!extracted.isEmpty()) {
-                            colorList.setSelectedIndex(0);
-                            colorList.ensureIndexIsVisible(0);
-                        }
+                        progressStatsLabel.setText("Left: " + initTotal + " / " + initTotal + " px  (0 done)");
+                        rebuildFilteredModel.run();
                         syncColorSummaryAndConfig.run();
                         overlayLabel.setText("Overlay: " + dimW + " x " + dimH + " loaded");
                         overlayLabel.setForeground(okColor);
@@ -563,14 +740,25 @@ public final class Main {
 
         clearBtn.addActionListener(e -> {
             hasOverlay = false;
+            lastProgressMtime[0] = -1L;
             deleteOverlayFiles();
+            allColorEntries.clear();
+            searchField.setText("");
             colorModel.clear();
+            progressStatsLabel.setText("");
             syncColorSummaryAndConfig.run();
             overlayLabel.setText("Overlay: None loaded");
             overlayLabel.setForeground(muted);
         });
 
+        hideEaselCheck.addActionListener(e -> scheduleConfigWrite(
+                hasOverlay && showOverlayCheck.isSelected(),
+                opacitySlider.getValue(),
+                hasOverlay ? buildFilterSpec(allColorEntries.size(), allColorEntries::get) : "all",
+                hideEaselCheck.isSelected(),
+                colorCheckBox.isSelected()));
         showOverlayCheck.addActionListener(e -> syncColorSummaryAndConfig.run());
+        colorCheckBox.addActionListener(e -> syncColorSummaryAndConfig.run());
         opacitySlider.addChangeListener(e -> {
             opacityValLabel.setText("Opacity: " + opacitySlider.getValue() + "%");
             syncColorSummaryAndConfig.run();
@@ -580,7 +768,6 @@ public final class Main {
             if (busy) return;
             busy = true;
             injectBtn.setEnabled(false);
-            uninjectBtn.setEnabled(false);
             statusLabel.setText("Status: Injecting...");
             statusLabel.setForeground(warnColor);
 
@@ -613,7 +800,6 @@ public final class Main {
                             statusLabel.setText("Status: Pick a Minecraft process & click Inject");
                             statusLabel.setForeground(danger);
                             injectBtn.setEnabled(true);
-                            uninjectBtn.setEnabled(activePid != null);
                             busy = false;
                         });
                         return;
@@ -632,7 +818,6 @@ public final class Main {
                         statusLabel.setText("Status: Injected & Active (PID " + finalPid + ")");
                         statusLabel.setForeground(okColor);
                         injectBtn.setEnabled(true);
-                        uninjectBtn.setEnabled(true);
                         busy = false;
                     });
                 } catch (Throwable t) {
@@ -641,54 +826,60 @@ public final class Main {
                         statusLabel.setText("Status: Error — " + t.getClass().getSimpleName());
                         statusLabel.setForeground(danger);
                         injectBtn.setEnabled(true);
-                        uninjectBtn.setEnabled(activePid != null);
                         busy = false;
                     });
                 }
             }, "PaintZoom-Inject").start();
         };
 
-        Runnable doUninject = () -> {
-            if (busy) return;
-            busy = true;
-            injectBtn.setEnabled(false);
-            uninjectBtn.setEnabled(false);
-            statusLabel.setText("Status: Uninjecting...");
-            statusLabel.setForeground(warnColor);
-
-            new Thread(() -> {
-                try {
-                    deleteOverlayFiles();
-                    hasOverlay = false;
-                    uninjectActive();
-                    SwingUtilities.invokeLater(() -> {
-                        statusLabel.setText("Status: Uninjected (vanilla restored)");
-                        statusLabel.setForeground(muted);
-                        injectBtn.setEnabled(true);
-                        uninjectBtn.setEnabled(false);
-                        busy = false;
-                    });
-                } catch (Throwable t) {
-                    t.printStackTrace(System.err);
-                    SwingUtilities.invokeLater(() -> {
-                        statusLabel.setText("Status: Uninject failed — " + t.getClass().getSimpleName());
-                        statusLabel.setForeground(danger);
-                        injectBtn.setEnabled(true);
-                        uninjectBtn.setEnabled(activePid != null);
-                        busy = false;
-                    });
-                }
-            }, "PaintZoom-Uninject").start();
-        };
-
         injectBtn.addActionListener(e -> doInject.run());
-        uninjectBtn.addActionListener(e -> doUninject.run());
+
+        Timer progressTimer = new Timer(450, e -> {
+            if (!hasOverlay || allColorEntries.isEmpty() || !Files.isRegularFile(PROGRESS_FILE)) {
+                return;
+            }
+            try {
+                long mtime = Files.getLastModifiedTime(PROGRESS_FILE).toMillis();
+                if (mtime == lastProgressMtime[0]) {
+                    return;
+                }
+                List<String> lines = Files.readAllLines(PROGRESS_FILE, StandardCharsets.UTF_8);
+                int totalAll = 0;
+                int totalDone = 0;
+                int totalLeft = 0;
+                Map<Integer, Integer> leftByRgb = new HashMap<>();
+                for (String line : lines) {
+                    int eq = line.indexOf('=');
+                    if (eq <= 0) continue;
+                    String k = line.substring(0, eq).trim();
+                    String v = line.substring(eq + 1).trim();
+                    int val = Integer.parseInt(v);
+                    if ("total".equals(k)) totalAll = val;
+                    else if ("done".equals(k)) totalDone = val;
+                    else if ("left".equals(k)) totalLeft = val;
+                    else if (k.length() == 6) {
+                        int rgb = parseHex6(k, 0);
+                        if (rgb >= 0) {
+                            leftByRgb.put(rgb, val);
+                        }
+                    }
+                }
+                lastProgressMtime[0] = mtime;
+                for (ColorEntry entry : allColorEntries) {
+                    entry.remaining = leftByRgb.getOrDefault(entry.rgb, 0);
+                }
+                progressStatsLabel.setText("Left: " + totalLeft + " / " + totalAll + " px  (" + totalDone + " done)");
+                colorList.repaint();
+            } catch (Exception ignored) {
+            }
+        });
+        progressTimer.start();
 
         frame.addWindowListener(new WindowAdapter() {
             @Override
             public void windowClosing(WindowEvent e) {
+                progressTimer.stop();
                 injectBtn.setEnabled(false);
-                uninjectBtn.setEnabled(false);
                 deleteOverlayFiles();
                 if (activePid != null) {
                     statusLabel.setText("Status: Uninjecting before exit...");
@@ -711,6 +902,7 @@ public final class Main {
         });
 
         frame.setVisible(true);
+        checkForUpdatesAsync(frame, updateBannerBtn);
         statusLabel.setText("Status: Searching for Minecraft...");
         statusLabel.setForeground(warnColor);
         injectBtn.setEnabled(false);
@@ -747,10 +939,12 @@ public final class Main {
         }
     }
 
-    private static synchronized void scheduleConfigWrite(boolean enabled, int opacity, String filter) {
+    private static synchronized void scheduleConfigWrite(boolean enabled, int opacity, String filter, boolean hideEasel, boolean colorCheck) {
         cfgEnabled = enabled;
         cfgOpacity = opacity;
         cfgFilter = (filter != null && !filter.isEmpty()) ? filter : "all";
+        cfgHideEasel = hideEasel;
+        cfgColorCheck = colorCheck;
         cfgDirty = true;
         if (cfgWriterRunning) {
             return;
@@ -761,6 +955,8 @@ public final class Main {
                 boolean e;
                 int o;
                 String f;
+                boolean h;
+                boolean c;
                 synchronized (Main.class) {
                     if (!cfgDirty) {
                         cfgWriterRunning = false;
@@ -770,8 +966,10 @@ public final class Main {
                     e = cfgEnabled;
                     o = cfgOpacity;
                     f = cfgFilter;
+                    h = cfgHideEasel;
+                    c = cfgColorCheck;
                 }
-                writeConfigFile(e, o, f);
+                writeConfigFile(e, o, f, h, c);
                 try {
                     Thread.sleep(40L);
                 } catch (InterruptedException ignored) {
@@ -798,11 +996,15 @@ public final class Main {
         }
     }
 
-    private static void writeConfigFile(boolean enabled, int opacity, String filter) {
+    private static void writeConfigFile(boolean enabled, int opacity, String filter, boolean hideEasel, boolean colorCheck) {
         writeFileAtomic(
                 CONFIG_TMP_FILE,
                 CONFIG_FILE,
-                "enabled=" + enabled + "\nopacity=" + opacity + "\nfilter=" + filter + "\n");
+                "enabled=" + enabled
+                        + "\nopacity=" + opacity
+                        + "\nhideEasel=" + hideEasel
+                        + "\ncolorCheck=" + colorCheck
+                        + "\nfilter=" + filter + "\n");
     }
 
     private static String buildFilterSpec(int total, IntFunction<ColorEntry> at) {
@@ -941,7 +1143,7 @@ public final class Main {
                 name = fallback[0];
                 recipe = fallback[1];
             }
-            String label = name + " (" + recipe + ")  (" + count + " px)";
+            String label = name + " (" + recipe + ")";
             list.add(new ColorEntry(rgb, label, hex6, count, false));
         }
         list.sort((a, b) -> {
@@ -1118,6 +1320,11 @@ public final class Main {
         }
 
         @Override
+        public Dimension getPreferredSize() {
+            return new Dimension(520, 28);
+        }
+
+        @Override
         public Component getListCellRendererComponent(
                 JList<? extends ColorEntry> list,
                 ColorEntry value,
@@ -1167,7 +1374,7 @@ public final class Main {
             java.awt.FontMetrics fm = g2.getFontMetrics();
             int textY = (h - fm.getHeight()) / 2 + fm.getAscent();
             g2.setColor(item.selected ? text : muted);
-            g2.drawString(item.displayLabel, 54, textY);
+            g2.drawString(item.displayLabel(), 54, textY);
 
             if (focusedRow) {
                 g2.setColor(FOCUS_EDGE);
@@ -1182,20 +1389,164 @@ public final class Main {
             Files.deleteIfExists(OVERLAY_FILE);
             Files.deleteIfExists(CONFIG_TMP_FILE);
             Files.deleteIfExists(CONFIG_FILE);
+            Files.deleteIfExists(PROGRESS_TMP_FILE);
+            Files.deleteIfExists(PROGRESS_FILE);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static JLabel makeSectionHeader(String title, Color fg) {
+        JLabel lbl = new JLabel(title);
+        lbl.setFont(FONT_SECTION);
+        lbl.setForeground(fg);
+        lbl.setAlignmentX(0f);
+        return lbl;
+    }
+
+    private static void checkForUpdatesAsync(JFrame parentFrame, JButton updateBannerBtn) {
+        new Thread(() -> {
+            try {
+                HttpClient client = HttpClient.newBuilder()
+                        .connectTimeout(Duration.ofSeconds(5))
+                        .followRedirects(HttpClient.Redirect.NORMAL)
+                        .build();
+                HttpRequest req = HttpRequest.newBuilder(URI.create(RELEASES_API_URL))
+                        .timeout(Duration.ofSeconds(5))
+                        .header("User-Agent", "PaintingZoom/" + APP_VERSION)
+                        .header("Accept", "application/vnd.github+json")
+                        .GET()
+                        .build();
+                HttpResponse<String> resp = client.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                if (resp.statusCode() != 200 || resp.body() == null) {
+                    return;
+                }
+                String body = resp.body();
+                Matcher tm = GH_TAG.matcher(body);
+                if (!tm.find()) {
+                    return;
+                }
+                String latestTag = tm.group(1).trim();
+                if (compareVersions(latestTag, APP_VERSION) <= 0) {
+                    return;
+                }
+                Matcher um = GH_URL.matcher(body);
+                String downloadUrl = um.find() ? um.group(1).trim() : RELEASES_PAGE_URL;
+
+                SwingUtilities.invokeLater(() -> {
+                    updateBannerBtn.setText("Update: " + latestTag);
+                    for (var al : updateBannerBtn.getActionListeners()) {
+                        updateBannerBtn.removeActionListener(al);
+                    }
+                    updateBannerBtn.addActionListener(ev -> openUrl(downloadUrl));
+                    updateBannerBtn.setVisible(true);
+                    if (updateBannerBtn.getParent() != null) {
+                        updateBannerBtn.getParent().revalidate();
+                        updateBannerBtn.getParent().repaint();
+                    }
+
+                    Object[] options = { "Download Update", "Later" };
+                    int choice = JOptionPane.showOptionDialog(
+                            parentFrame,
+                            "A new update for PaintingZoom is available!\n\n"
+                                    + "Current version: v" + APP_VERSION + "\n"
+                                    + "Latest version: " + latestTag + "\n\n"
+                                    + "Would you like to open the download page?",
+                            "PaintingZoom Update Available",
+                            JOptionPane.YES_NO_OPTION,
+                            JOptionPane.INFORMATION_MESSAGE,
+                            null,
+                            options,
+                            options[0]);
+                    if (choice == JOptionPane.YES_OPTION) {
+                        openUrl(downloadUrl);
+                    }
+                });
+            } catch (Exception ignored) {
+            }
+        }, "PaintZoom-UpdateCheck").start();
+    }
+
+    private static int compareVersions(String latest, String current) {
+        int[] a = parseVersionParts(latest);
+        int[] b = parseVersionParts(current);
+        int len = Math.max(a.length, b.length);
+        for (int i = 0; i < len; i++) {
+            int av = i < a.length ? a[i] : 0;
+            int bv = i < b.length ? b[i] : 0;
+            if (av != bv) {
+                return Integer.compare(av, bv);
+            }
+        }
+        return 0;
+    }
+
+    private static int[] parseVersionParts(String raw) {
+        if (raw == null) {
+            return new int[] { 0 };
+        }
+        String s = raw.trim();
+        if (s.startsWith("v") || s.startsWith("V")) {
+            s = s.substring(1);
+        }
+        int dash = s.indexOf('-');
+        if (dash >= 0) {
+            s = s.substring(0, dash);
+        }
+        String[] tokens = s.split("\\.");
+        int[] nums = new int[tokens.length];
+        for (int i = 0; i < tokens.length; i++) {
+            try {
+                nums[i] = Integer.parseInt(tokens[i].replaceAll("[^0-9]", ""));
+            } catch (NumberFormatException ignored) {
+                nums[i] = 0;
+            }
+        }
+        return nums;
+    }
+
+    private static void openUrl(String url) {
+        try {
+            if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
+                Desktop.getDesktop().browse(URI.create(url));
+            }
         } catch (Exception ignored) {
         }
     }
 
     private static JButton styleButton(JButton btn, Color bg, Color fg) {
-        btn.setBackground(bg);
-        btn.setForeground(fg);
-        btn.setFocusPainted(false);
-        btn.setBorderPainted(false);
-        btn.setOpaque(true);
-        btn.setFont(FONT_UI_BOLD);
-        btn.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-        btn.setBorder(BorderFactory.createEmptyBorder(7, 14, 7, 14));
-        return btn;
+        JButton styled = new JButton(btn.getText()) {
+            @Override
+            protected void paintComponent(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                Color fill = getBackground();
+                if (!isEnabled()) {
+                    fill = new Color(fill.getRed(), fill.getGreen(), fill.getBlue(), 95);
+                } else if (getModel().isPressed()) {
+                    fill = fill.darker();
+                } else if (getModel().isRollover()) {
+                    fill = new Color(
+                            Math.min(255, fill.getRed() + 18),
+                            Math.min(255, fill.getGreen() + 18),
+                            Math.min(255, fill.getBlue() + 18));
+                }
+                g2.setColor(fill);
+                g2.fillRoundRect(0, 0, getWidth(), getHeight(), 8, 8);
+                g2.dispose();
+                super.paintComponent(g);
+            }
+        };
+        styled.setBackground(bg);
+        styled.setForeground(fg);
+        styled.setFocusPainted(false);
+        styled.setBorderPainted(false);
+        styled.setContentAreaFilled(false);
+        styled.setOpaque(false);
+        styled.setRolloverEnabled(true);
+        styled.setFont(FONT_UI_BOLD);
+        styled.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        styled.setBorder(BorderFactory.createEmptyBorder(7, 14, 7, 14));
+        return styled;
     }
 
     private static synchronized void injectInto(String pid) throws Exception {

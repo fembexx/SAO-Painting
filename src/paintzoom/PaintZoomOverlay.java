@@ -3,6 +3,7 @@ package paintzoom;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.function.Supplier;
 
 /**
@@ -14,12 +15,17 @@ public final class PaintZoomOverlay {
 
     private static final Path OVERLAY_FILE = Path.of(System.getProperty("java.io.tmpdir"), "paintzoom-overlay.json");
     private static final Path CONFIG_FILE = Path.of(System.getProperty("java.io.tmpdir"), "paintzoom-overlay-cfg.txt");
+    private static final Path PROGRESS_FILE = Path.of(System.getProperty("java.io.tmpdir"), "paintzoom-progress.txt");
+    private static final Path PROGRESS_TMP_FILE = Path.of(System.getProperty("java.io.tmpdir"), "paintzoom-progress.txt.tmp");
 
     private static volatile boolean watcherStarted = false;
     private static volatile long lastJsonMtime = -1L;
     private static volatile long lastCfgMtime = -1L;
 
     private static volatile boolean enabled = false;
+    private static volatile boolean hideEasel = true;
+    private static volatile boolean lastEaselHidden = false;
+    private static volatile boolean colorCheck = false;
     private static volatile boolean filterNone = false;
     private static volatile String lastFilterSpec = "all";
     private static volatile int tintArgb = (Math.round(45 * 255.0f / 100.0f) << 24) | 0x00FFFFFF;
@@ -28,6 +34,15 @@ public final class PaintZoomOverlay {
     private static volatile int[] rawPixels = null;
     private static volatile int[] pixels = null;
     private static volatile int pixelVersion = 0;
+    private static int lastCanvasHash = 0;
+    private static int lastCheckedPixelVersion = -1;
+    private static boolean lastColorCheckMode = false;
+    private static int[] checkedPixels = null;
+    private static int renderVersion = 0;
+    private static int lastProgressHash = 0;
+    private static int lastProgressPixelVersion = -1;
+    private static volatile String pendingProgressText = null;
+    private static volatile boolean progressWriterRunning = false;
 
     private static volatile int uploadedVersion = -1;
     private static volatile Object textureId = null;
@@ -68,6 +83,19 @@ public final class PaintZoomOverlay {
         return enabled && !filterNone && width > 0 && height > 0 && pixels != null;
     }
 
+    public static boolean isHideEasel() {
+        ensureWatcher();
+        return hideEasel;
+    }
+
+    public static boolean consumeEaselHideChanged(boolean hiddenNow) {
+        if (hiddenNow != lastEaselHidden) {
+            lastEaselHidden = hiddenNow;
+            return true;
+        }
+        return false;
+    }
+
     public static int getPixelVersion() {
         return pixelVersion;
     }
@@ -105,6 +133,239 @@ public final class PaintZoomOverlay {
         return pixels;
     }
 
+    public static int[] getRenderPixels() {
+        return (lastColorCheckMode && checkedPixels != null) ? checkedPixels : pixels;
+    }
+
+    public static int updateRenderPixels(int[] canvasComposite, int[] docColors, int canvasW, int canvasH) {
+        int[] base = pixels;
+        int[] raw = rawPixels;
+        int pVer = pixelVersion;
+        int w = width;
+        int hh = height;
+
+        int h = (canvasComposite != null ? canvasComposite.length : 0);
+        if (canvasComposite != null && docColors != null && canvasW > 0 && canvasH > 0) {
+            for (int i = 0; i < canvasComposite.length; i++) {
+                h = h * 31 + canvasComposite[i];
+            }
+            for (int i = 0; i < docColors.length; i++) {
+                h = h * 31 + docColors[i];
+            }
+            if (raw != null && w > 0 && hh > 0 && (h != lastProgressHash || lastProgressPixelVersion != pVer)) {
+                lastProgressHash = h;
+                lastProgressPixelVersion = pVer;
+                computeAndScheduleProgress(raw, canvasComposite, docColors, w, hh, canvasW, canvasH);
+            }
+        }
+
+        if (!colorCheck || base == null || canvasComposite == null || docColors == null || canvasW <= 0 || canvasH <= 0) {
+            if (lastColorCheckMode || lastCheckedPixelVersion != pVer) {
+                lastColorCheckMode = false;
+                checkedPixels = null;
+                lastCheckedPixelVersion = pVer;
+                renderVersion++;
+            }
+            return renderVersion;
+        }
+
+        if (lastColorCheckMode
+                && lastCheckedPixelVersion == pVer
+                && h == lastCanvasHash
+                && checkedPixels != null
+                && checkedPixels.length == base.length) {
+            return renderVersion;
+        }
+
+        int[] out = (checkedPixels != null && checkedPixels.length == base.length)
+                ? checkedPixels
+                : new int[base.length];
+
+        for (int oy = 0; oy < hh; oy++) {
+            int cy = (oy * canvasH) / hh;
+            int oRow = oy * w;
+            int cRow = cy * canvasW;
+            for (int ox = 0; ox < w; ox++) {
+                int idx = oRow + ox;
+                int target = base[idx];
+                if (target == 0) {
+                    out[idx] = 0;
+                    continue;
+                }
+                int cx = (ox * canvasW) / w;
+                int cIdx = cRow + cx;
+                int colorId = (cIdx >= 0 && cIdx < canvasComposite.length) ? canvasComposite[cIdx] : 0;
+                if (colorId <= 0) {
+                    out[idx] = target;
+                    continue;
+                }
+                int painted = (cIdx >= 0 && cIdx < docColors.length) ? docColors[cIdx] : 0;
+                if (((painted >>> 24) & 0xFF) < 16) {
+                    out[idx] = target;
+                    continue;
+                }
+                int dr = ((painted >>> 16) & 0xFF) - ((target >>> 16) & 0xFF);
+                int dg = ((painted >>> 8) & 0xFF) - ((target >>> 8) & 0xFF);
+                int db = (painted & 0xFF) - (target & 0xFF);
+                int distSq = dr * dr + dg * dg + db * db;
+                if (distSq <= 324) {
+                    out[idx] = 0;
+                } else if (distSq <= 3025) {
+                    out[idx] = 0xFFFACC15;
+                } else {
+                    out[idx] = 0xFFEF4444;
+                }
+            }
+        }
+
+        checkedPixels = out;
+        lastCanvasHash = h;
+        lastCheckedPixelVersion = pVer;
+        lastColorCheckMode = true;
+        renderVersion++;
+        return renderVersion;
+    }
+
+    private static void computeAndScheduleProgress(
+            int[] raw,
+            int[] canvasComposite,
+            int[] docColors,
+            int w,
+            int hh,
+            int canvasW,
+            int canvasH) {
+        int total = 0;
+        int done = 0;
+        int cap = 256;
+        int mask = cap - 1;
+        int[] keys = new int[cap];
+        int[] leftCounts = new int[cap];
+        int distinct = 0;
+
+        for (int oy = 0; oy < hh; oy++) {
+            int cy = (oy * canvasH) / hh;
+            int oRow = oy * w;
+            int cRow = cy * canvasW;
+            for (int ox = 0; ox < w; ox++) {
+                int target = raw[oRow + ox];
+                if (target == 0) {
+                    continue;
+                }
+                total++;
+                int cx = (ox * canvasW) / w;
+                int cIdx = cRow + cx;
+                int colorId = (cIdx >= 0 && cIdx < canvasComposite.length) ? canvasComposite[cIdx] : 0;
+                boolean match = false;
+                if (colorId > 0 && cIdx >= 0 && cIdx < docColors.length) {
+                    int painted = docColors[cIdx];
+                    if (((painted >>> 24) & 0xFF) >= 16) {
+                        int dr = ((painted >>> 16) & 0xFF) - ((target >>> 16) & 0xFF);
+                        int dg = ((painted >>> 8) & 0xFF) - ((target >>> 8) & 0xFF);
+                        int db = (painted & 0xFF) - (target & 0xFF);
+                        match = (dr * dr + dg * dg + db * db) <= 324;
+                    }
+                }
+                if (match) {
+                    done++;
+                } else {
+                    int rgbKey = target & 0x00FFFFFF;
+                    int slotKey = rgbKey == 0 ? 0x01000000 : rgbKey;
+                    if (distinct * 2 >= cap) {
+                        cap <<= 1;
+                        mask = cap - 1;
+                        int[] nKeys = new int[cap];
+                        int[] nCounts = new int[cap];
+                        for (int k = 0; k < keys.length; k++) {
+                            if (keys[k] != 0) {
+                                int ns = mixHash(keys[k]) & mask;
+                                while (nKeys[ns] != 0) {
+                                    ns = (ns + 1) & mask;
+                                }
+                                nKeys[ns] = keys[k];
+                                nCounts[ns] = leftCounts[k];
+                            }
+                        }
+                        keys = nKeys;
+                        leftCounts = nCounts;
+                    }
+                    int slot = mixHash(slotKey) & mask;
+                    while (true) {
+                        if (keys[slot] == 0) {
+                            keys[slot] = slotKey;
+                            leftCounts[slot] = 1;
+                            distinct++;
+                            break;
+                        }
+                        if (keys[slot] == slotKey) {
+                            leftCounts[slot]++;
+                            break;
+                        }
+                        slot = (slot + 1) & mask;
+                    }
+                }
+            }
+        }
+
+        int left = total - done;
+        StringBuilder sb = new StringBuilder(256);
+        sb.append("total=").append(total).append('\n');
+        sb.append("done=").append(done).append('\n');
+        sb.append("left=").append(left).append('\n');
+        for (int k = 0; k < keys.length; k++) {
+            if (keys[k] != 0) {
+                int rgb = keys[k] == 0x01000000 ? 0 : keys[k];
+                String hex = Integer.toHexString(rgb);
+                for (int p = hex.length(); p < 6; p++) {
+                    sb.append('0');
+                }
+                sb.append(hex).append('=').append(leftCounts[k]).append('\n');
+            }
+        }
+        scheduleProgressWrite(sb.toString());
+    }
+
+    private static synchronized void scheduleProgressWrite(String content) {
+        pendingProgressText = content;
+        if (progressWriterRunning) {
+            return;
+        }
+        progressWriterRunning = true;
+        Thread t = new Thread(() -> {
+            while (true) {
+                String text;
+                synchronized (PaintZoomOverlay.class) {
+                    text = pendingProgressText;
+                    if (text == null) {
+                        progressWriterRunning = false;
+                        return;
+                    }
+                    pendingProgressText = null;
+                }
+                try {
+                    Files.writeString(PROGRESS_TMP_FILE, text, StandardCharsets.UTF_8);
+                    try {
+                        Files.move(PROGRESS_TMP_FILE, PROGRESS_FILE,
+                                StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                    } catch (Exception fallback) {
+                        Files.move(PROGRESS_TMP_FILE, PROGRESS_FILE, StandardCopyOption.REPLACE_EXISTING);
+                    }
+                } catch (Exception ignored) {
+                }
+                try {
+                    Thread.sleep(150L);
+                } catch (InterruptedException ignored) {
+                    synchronized (PaintZoomOverlay.class) {
+                        progressWriterRunning = false;
+                    }
+                    return;
+                }
+            }
+        }, "PaintZoom-ProgressWriter");
+        t.setDaemon(true);
+        t.setPriority(Thread.MIN_PRIORITY);
+        t.start();
+    }
+
     public static int getTintArgb() {
         return tintArgb;
     }
@@ -116,6 +377,18 @@ public final class PaintZoomOverlay {
     public static void clearCache() {
         uploadedVersion = -1;
         textureId = null;
+        lastEaselHidden = false;
+        lastCanvasHash = 0;
+        lastCheckedPixelVersion = -1;
+        lastColorCheckMode = false;
+        checkedPixels = null;
+        lastProgressHash = 0;
+        lastProgressPixelVersion = -1;
+        try {
+            Files.deleteIfExists(PROGRESS_TMP_FILE);
+            Files.deleteIfExists(PROGRESS_FILE);
+        } catch (Exception ignored) {
+        }
     }
 
     private static void pollOnce() {
@@ -134,6 +407,13 @@ public final class PaintZoomOverlay {
                         pendingReleaseId = textureId;
                         textureId = null;
                         uploadedVersion = -1;
+                    }
+                    lastProgressHash = 0;
+                    lastProgressPixelVersion = -1;
+                    try {
+                        Files.deleteIfExists(PROGRESS_TMP_FILE);
+                        Files.deleteIfExists(PROGRESS_FILE);
+                    } catch (Exception ignored) {
                     }
                 }
             } else {
@@ -196,6 +476,10 @@ public final class PaintZoomOverlay {
                     nextOpacity = Integer.parseInt(line.substring(8).trim());
                 } catch (NumberFormatException ignored) {
                 }
+            } else if (line.startsWith("hideEasel=")) {
+                hideEasel = Boolean.parseBoolean(line.substring(10).trim());
+            } else if (line.startsWith("colorCheck=")) {
+                colorCheck = Boolean.parseBoolean(line.substring(11).trim());
             } else if (line.startsWith("filter=")) {
                 String f = line.substring(7).trim();
                 nextFilter = f.isEmpty() ? "none" : f;
