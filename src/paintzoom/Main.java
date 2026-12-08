@@ -72,7 +72,7 @@ import java.util.regex.Pattern;
 
 public final class Main {
 
-    private static final String APP_VERSION = "0.5.0";
+    private static final String APP_VERSION = "0.5.1";
     private static final String RELEASES_API_URL = "https://api.github.com/repos/fembexx/SAO-Painting/releases/latest";
     private static final String RELEASES_PAGE_URL = "https://github.com/fembexx/SAO-Painting/releases";
 
@@ -1171,20 +1171,22 @@ public final class Main {
         }
 
         for (int i = 0; i < SAO_DYE_NAMES.length; i++) {
-            int ri = SAO_DYE_R[i];
-            int gi = SAO_DYE_G[i];
-            int bi = SAO_DYE_B[i];
+            double lri = Math.log(Math.max(1e-4, srgbToLinear(SAO_DYE_R[i])));
+            double lgi = Math.log(Math.max(1e-4, srgbToLinear(SAO_DYE_G[i])));
+            double lbi = Math.log(Math.max(1e-4, srgbToLinear(SAO_DYE_B[i])));
             for (int j = i + 1; j < SAO_DYE_NAMES.length; j++) {
-                int rj = SAO_DYE_R[j];
-                int gj = SAO_DYE_G[j];
-                int bj = SAO_DYE_B[j];
+                double lrj = Math.log(Math.max(1e-4, srgbToLinear(SAO_DYE_R[j])));
+                double lgj = Math.log(Math.max(1e-4, srgbToLinear(SAO_DYE_G[j])));
+                double lbj = Math.log(Math.max(1e-4, srgbToLinear(SAO_DYE_B[j])));
                 for (int[] ratio : MIX_RATIOS) {
                     int pa = ratio[0];
                     int pb = ratio[1];
-                    int tot = pa + pb;
-                    int mr = Math.round((ri * pa + rj * pb) / (float) tot);
-                    int mg = Math.round((gi * pa + gj * pb) / (float) tot);
-                    int mb = Math.round((bi * pa + bj * pb) / (float) tot);
+                    double tot = pa + pb;
+                    double wa = pa / tot;
+                    double wb = pb / tot;
+                    int mr = linearToSrgb(Math.exp(wa * lri + wb * lrj));
+                    int mg = linearToSrgb(Math.exp(wa * lgi + wb * lgj));
+                    int mb = linearToSrgb(Math.exp(wa * lbi + wb * lbj));
                     long dist = redmeanDist(r1, g1, b1, mr, mg, mb);
                     if (dist < bestDist) {
                         bestDist = dist;
@@ -1200,7 +1202,17 @@ public final class Main {
         }
 
         String realName = describeColorName(r1, g1, b1, pureMatchName);
-        return new String[] { realName, bestRecipe != null ? bestRecipe : "Custom" };
+        return new String[] { realName, bestRecipe != null ? bestRecipe + ", 100% opacity" : "Custom" };
+    }
+
+    private static double srgbToLinear(int c) {
+        double n = c / 255.0;
+        return n <= 0.04045 ? n / 12.92 : Math.pow((n + 0.055) / 1.055, 2.4);
+    }
+
+    private static int linearToSrgb(double x) {
+        double n = x <= 0.0031308 ? x * 12.92 : 1.055 * Math.pow(x, 0.4166666666666667) - 0.055;
+        return (int) Math.max(0, Math.min(255, Math.round(n * 255.0)));
     }
 
     private static long redmeanDist(int r1, int g1, int b1, int r2, int g2, int b2) {
