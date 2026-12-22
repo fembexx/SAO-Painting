@@ -19,6 +19,8 @@ import java.lang.module.ModuleReader;
 import java.lang.module.ResolvedModule;
 import java.net.URI;
 import java.net.URL;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.List;
@@ -85,6 +87,10 @@ public final class PaintZoomMapper {
         public final String screenCellAtMethod;
         public final String screenDrawButtonMethod;
 
+        public final String docWidthMethod;
+        public final String docHeightMethod;
+        public final String docColorsMethod;
+
         public Mappings(
                 String cameraInternal,
                 String screenInternal,
@@ -122,7 +128,10 @@ public final class PaintZoomMapper {
                 String screenIsOverUiMethod,
                 String screenUpdateHoverMethod,
                 String screenCellAtMethod,
-                String screenDrawButtonMethod) {
+                String screenDrawButtonMethod,
+                String docWidthMethod,
+                String docHeightMethod,
+                String docColorsMethod) {
             this.cameraInternal = cameraInternal;
             this.screenInternal = screenInternal;
             this.easelRendererInternal = easelRendererInternal;
@@ -160,6 +169,9 @@ public final class PaintZoomMapper {
             this.screenUpdateHoverMethod = screenUpdateHoverMethod;
             this.screenCellAtMethod = screenCellAtMethod;
             this.screenDrawButtonMethod = screenDrawButtonMethod;
+            this.docWidthMethod = docWidthMethod;
+            this.docHeightMethod = docHeightMethod;
+            this.docColorsMethod = docColorsMethod;
         }
 
         public String toSummaryString() {
@@ -208,15 +220,13 @@ public final class PaintZoomMapper {
             }
         }
 
-        // Strategy 2: CodeSource ZipFile on disk
+        // Strategy 2: CodeSource ZipFile on disk (supports file:, jar:, and NeoForge union: URLs)
         if (saoAnchor.getProtectionDomain() != null && saoAnchor.getProtectionDomain().getCodeSource() != null) {
             URL loc = saoAnchor.getProtectionDomain().getCodeSource().getLocation();
-            if (loc != null && "file".equalsIgnoreCase(loc.getProtocol())) {
-                File f = new File(URI.create(loc.toString()));
-                if (f.isFile()) {
-                    try (ZipFile zf = new ZipFile(f)) {
-                        return resolveFromZip(zf);
-                    }
+            File f = extractJarFileFromUrl(loc);
+            if (f != null && f.isFile()) {
+                try (ZipFile zf = new ZipFile(f)) {
+                    return resolveFromZip(zf);
                 }
             }
         }
@@ -347,9 +357,15 @@ public final class PaintZoomMapper {
                         break;
                     }
                 }
-            } else if ("()Z".equals(desc)) {
+            } else if ("()Z".equals(desc)
+                    && (mm.flags().flagsMask() & ClassFile.ACC_PUBLIC) != 0
+                    && (mm.flags().flagsMask() & ClassFile.ACC_STATIC) != 0
+                    && !mName.startsWith("lambda$")) {
                 camIsActiveMethod = mName;
-            } else if ("(I)V".equals(desc)) {
+            } else if ("(I)V".equals(desc)
+                    && (mm.flags().flagsMask() & ClassFile.ACC_PUBLIC) != 0
+                    && (mm.flags().flagsMask() & ClassFile.ACC_STATIC) != 0
+                    && !mName.startsWith("lambda$")) {
                 camZoomStepMethod = mName;
             } else if (desc.startsWith("(F)" + innerPrefix)) {
                 camComputePoseMethod = mName;
@@ -395,10 +411,11 @@ public final class PaintZoomMapper {
             }
         }
 
-        if (camGetFrameSizeMethod != null) {
+        if (camGetFrameSizeMethod != null && cdFrameSize != null) {
             for (MethodModel mm : camModel.methods()) {
                 if (camGetFrameSizeMethod.equals(mm.methodName().stringValue())
                         && mm.methodTypeSymbol().parameterCount() == 0
+                        && cdFrameSize.equals(mm.methodTypeSymbol().returnType())
                         && mm.code().isPresent()) {
                     for (CodeElement ce : mm.code().get()) {
                         if (ce instanceof TypeCheckInstruction tci && tci.opcode() == Opcode.INSTANCEOF) {
@@ -447,11 +464,13 @@ public final class PaintZoomMapper {
         for (MethodModel mm : scrModel.methods()) {
             String mName = mm.methodName().stringValue();
             String desc = mm.methodTypeSymbol().descriptorString();
-            if ("(DD)Z".equals(desc)) {
+            if ("(DD)Z".equals(desc) && !mName.startsWith("lambda$")) {
                 screenIsOverUiMethod = mName;
-            } else if ("(DD)V".equals(desc)) {
-                screenUpdateHoverMethod = mName;
-            } else if ("(DD)[I".equals(desc)) {
+            } else if ("(DD)V".equals(desc) && !mName.startsWith("lambda$")) {
+                if (!"mouseMoved".equals(mName) || screenUpdateHoverMethod == null) {
+                    screenUpdateHoverMethod = mName;
+                }
+            } else if ("(DD)[I".equals(desc) && !mName.startsWith("lambda$")) {
                 screenCellAtMethod = mName;
             } else if (DRAW_BTN_DESC.equals(desc)) {
                 screenDrawButtonMethod = mName;
@@ -539,6 +558,12 @@ public final class PaintZoomMapper {
         requireNonNull(screenSelectedColorField, "screenSelectedColorField");
 
         String docDesc = cdDoc.descriptorString();
+        String docInternal = docDesc.substring(1, docDesc.length() - 1);
+        String[] docMethods = resolveDocMethods(cf, scrModel, screenCellAtMethod, cdDoc, reader.apply(docInternal + ".class"));
+        String docWidthMethod = docMethods[0];
+        String docHeightMethod = docMethods[1];
+        String docColorsMethod = docMethods[2];
+
         String easelRendererInternal = findEaselRenderer(cf, classResources, reader, docDesc);
         ClassDesc cdEaselRenderer = easelRendererInternal != null ? ClassDesc.ofInternalName(easelRendererInternal) : null;
         String easelBlockInternal = findEaselBlock(cf, classResources, reader, easelRendererInternal);
@@ -581,7 +606,10 @@ public final class PaintZoomMapper {
                 screenIsOverUiMethod,
                 screenUpdateHoverMethod,
                 screenCellAtMethod,
-                screenDrawButtonMethod);
+                screenDrawButtonMethod,
+                docWidthMethod,
+                docHeightMethod,
+                docColorsMethod);
     }
 
     private static String findEaselRenderer(
@@ -690,6 +718,102 @@ public final class PaintZoomMapper {
             }
         }
         return hasSubmitBlockModel && referencesDoc;
+    }
+
+    private static String[] resolveDocMethods(
+            ClassFile cf,
+            ClassModel scrModel,
+            String screenCellAtMethod,
+            ClassDesc cdDoc,
+            byte[] docBytes) {
+        String wMethod = null;
+        String hMethod = null;
+        String colorsMethod = null;
+
+        // 1. Extract width() and height() from screenCellAtMethod(double, double) -> [I
+        for (MethodModel mm : scrModel.methods()) {
+            if (screenCellAtMethod.equals(mm.methodName().stringValue())
+                    && "(DD)[I".equals(mm.methodTypeSymbol().descriptorString())
+                    && mm.code().isPresent()) {
+                for (CodeElement ce : mm.code().get()) {
+                    if (ce instanceof InvokeInstruction inv
+                            && inv.opcode() == Opcode.INVOKEVIRTUAL
+                            && inv.owner().asSymbol().equals(cdDoc)
+                            && "()I".equals(inv.typeSymbol().descriptorString())) {
+                        if (wMethod == null) {
+                            wMethod = inv.name().stringValue();
+                        } else if (hMethod == null && !inv.name().stringValue().equals(wMethod)) {
+                            hMethod = inv.name().stringValue();
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Inspect Doc class for colors()[I (prefer "colors", else find ()[I method containing canvas paper constant -989230)
+        if (docBytes != null) {
+            ClassModel docModel = cf.parse(docBytes);
+            for (MethodModel mm : docModel.methods()) {
+                String mName = mm.methodName().stringValue();
+                String desc = mm.methodTypeSymbol().descriptorString();
+                if ((mm.flags().flagsMask() & ClassFile.ACC_STATIC) != 0) {
+                    continue;
+                }
+                if ("width".equals(mName) && "()I".equals(desc) && wMethod == null) {
+                    wMethod = "width";
+                } else if ("height".equals(mName) && "()I".equals(desc) && hMethod == null) {
+                    hMethod = "height";
+                } else if ("colors".equals(mName) && "()[I".equals(desc)) {
+                    colorsMethod = "colors";
+                } else if ("()[I".equals(desc) && colorsMethod == null && mm.code().isPresent()) {
+                    for (CodeElement ce : mm.code().get()) {
+                        if (ce instanceof ConstantInstruction ci
+                                && ci.constantValue() instanceof Integer iv
+                                && iv == -989230) {
+                            colorsMethod = mName;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (wMethod == null) wMethod = "width";
+        if (hMethod == null) hMethod = "height";
+        if (colorsMethod == null) colorsMethod = "colors";
+        return new String[] { wMethod, hMethod, colorsMethod };
+    }
+
+    private static File extractJarFileFromUrl(URL loc) {
+        if (loc == null) {
+            return null;
+        }
+        try {
+            if ("file".equalsIgnoreCase(loc.getProtocol())) {
+                return new File(loc.toURI());
+            }
+            String raw = URLDecoder.decode(loc.toString(), StandardCharsets.UTF_8);
+            while (raw.startsWith("union:") || raw.startsWith("jar:") || raw.startsWith("file:")) {
+                if (raw.startsWith("union:")) raw = raw.substring(6);
+                else if (raw.startsWith("jar:")) raw = raw.substring(4);
+                else if (raw.startsWith("file:")) raw = raw.substring(5);
+            }
+            int bang = raw.indexOf('!');
+            if (bang >= 0) {
+                raw = raw.substring(0, bang);
+            }
+            int hash = raw.lastIndexOf('#');
+            if (hash > 0 && !raw.substring(hash).contains("/") && !raw.substring(hash).contains("\\")) {
+                raw = raw.substring(0, hash);
+            }
+            while (raw.startsWith("/") && raw.length() > 2 && raw.charAt(2) == ':') {
+                raw = raw.substring(1);
+            }
+            File f = new File(raw);
+            return f.isFile() ? f : null;
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     private static void requireNonNull(Object val, String label) {

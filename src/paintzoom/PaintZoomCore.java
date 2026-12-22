@@ -55,6 +55,7 @@ public final class PaintZoomCore {
     private static final ClassDesc CD_ABS_TEX = ClassDesc.ofInternalName("net/minecraft/client/renderer/texture/AbstractTexture");
     private static final ClassDesc CD_TEX_MGR = ClassDesc.ofInternalName("net/minecraft/client/renderer/texture/TextureManager");
     private static final ClassDesc CD_MC = ClassDesc.ofInternalName("net/minecraft/client/Minecraft");
+    private static final ClassDesc CD_WINDOW = ClassDesc.ofInternalName("com/mojang/blaze3d/platform/Window");
     private static final String BLOCK_BEHAVIOUR_INTERNAL = "net/minecraft/world/level/block/state/BlockBehaviour";
     private static final ClassDesc CD_RENDER_SHAPE = ClassDesc.ofInternalName("net/minecraft/world/level/block/RenderShape");
     private static final ClassDesc CD_BLOCK_ENTITY_STATE = ClassDesc.ofInternalName("net/minecraft/client/renderer/blockentity/state/BlockEntityRenderState");
@@ -661,7 +662,7 @@ public final class PaintZoomCore {
                             cb.iconst_1();
                             cb.iaload();
                             cb.aload(docSlot);
-                            cb.invokevirtual(m.cdDoc, "width", MethodTypeDesc.of(CD_int));
+                            cb.invokevirtual(m.cdDoc, m.docWidthMethod, MethodTypeDesc.of(CD_int));
                             cb.imul();
                             cb.aload(cellSlot);
                             cb.iconst_0();
@@ -805,10 +806,10 @@ public final class PaintZoomCore {
         emitAxisBounds(code, m, tlSlot, brSlot, "y", y0Slot, y1Slot);
 
         code.aload(docSlot);
-        code.invokevirtual(m.cdDoc, "width", MethodTypeDesc.of(CD_int));
+        code.invokevirtual(m.cdDoc, m.docWidthMethod, MethodTypeDesc.of(CD_int));
         code.istore(wSlot);
         code.aload(docSlot);
-        code.invokevirtual(m.cdDoc, "height", MethodTypeDesc.of(CD_int));
+        code.invokevirtual(m.cdDoc, m.docHeightMethod, MethodTypeDesc.of(CD_int));
         code.istore(hSlot);
         code.iload(wSlot);
         code.ifle(ret);
@@ -1071,13 +1072,13 @@ public final class PaintZoomCore {
 
         code.labelBinding(hasDoc);
         code.aload(docSlot);
-        code.invokevirtual(m.cdDoc, "colors", MethodTypeDesc.of(CD_int.arrayType()));
+        code.invokevirtual(m.cdDoc, m.docColorsMethod, MethodTypeDesc.of(CD_int.arrayType()));
         code.astore(docColorsSlot);
         code.aload(docSlot);
-        code.invokevirtual(m.cdDoc, "width", MethodTypeDesc.of(CD_int));
+        code.invokevirtual(m.cdDoc, m.docWidthMethod, MethodTypeDesc.of(CD_int));
         code.istore(dwSlot);
         code.aload(docSlot);
-        code.invokevirtual(m.cdDoc, "height", MethodTypeDesc.of(CD_int));
+        code.invokevirtual(m.cdDoc, m.docHeightMethod, MethodTypeDesc.of(CD_int));
         code.istore(dhSlot);
 
         code.labelBinding(gotDocDims);
@@ -1089,6 +1090,84 @@ public final class PaintZoomCore {
                 MethodTypeDesc.of(CD_int, CD_int.arrayType(), CD_int.arrayType(), CD_int, CD_int));
         code.istore(verSlot);
 
+        // Project (0f, 0f) and (32f, 32f) first so stream-proof mode skips texture upload & gui.blit entirely
+        emitProject(code, m, 0f, 0f, tlSlot);
+        code.aload(tlSlot);
+        code.ifnull(ret);
+
+        emitProject(code, m, 32f, 32f, brSlot);
+        code.aload(brSlot);
+        code.ifnull(ret);
+
+        emitAxisBounds(code, m, tlSlot, brSlot, "x", x0Slot, x1Slot);
+        emitAxisBounds(code, m, tlSlot, brSlot, "y", y0Slot, y1Slot);
+
+        code.dload(x0Slot);
+        code.invokestatic(CD_MATH, "round", MethodTypeDesc.of(CD_long, CD_double));
+        code.l2i();
+        code.istore(ix0Slot);
+
+        code.dload(y0Slot);
+        code.invokestatic(CD_MATH, "round", MethodTypeDesc.of(CD_long, CD_double));
+        code.l2i();
+        code.istore(iy0Slot);
+
+        code.dload(x1Slot);
+        code.invokestatic(CD_MATH, "round", MethodTypeDesc.of(CD_long, CD_double));
+        code.l2i();
+        code.iload(ix0Slot);
+        code.isub();
+        code.istore(drawWSlot);
+
+        code.dload(y1Slot);
+        code.invokestatic(CD_MATH, "round", MethodTypeDesc.of(CD_long, CD_double));
+        code.l2i();
+        code.iload(iy0Slot);
+        code.isub();
+        code.istore(drawHSlot);
+
+        code.iload(drawWSlot);
+        code.ifle(ret);
+        code.iload(drawHSlot);
+        code.ifle(ret);
+
+        Label normalDraw = code.newLabel();
+        int winSlot = code.allocateLocal(TypeKind.REFERENCE);
+        int scaleSlot = code.allocateLocal(TypeKind.INT);
+        code.invokestatic(CD_OVERLAY, "isStreamProof", MethodTypeDesc.of(CD_boolean));
+        code.ifeq(normalDraw);
+
+        code.invokestatic(CD_MC, "getInstance", MethodTypeDesc.of(CD_MC));
+        code.invokevirtual(CD_MC, "getWindow", MethodTypeDesc.of(CD_WINDOW));
+        code.astore(winSlot);
+        code.aload(winSlot);
+        code.invokevirtual(CD_WINDOW, "getGuiScale", MethodTypeDesc.of(CD_int));
+        code.istore(scaleSlot);
+
+        code.iconst_1();
+        code.aload(winSlot);
+        code.invokevirtual(CD_WINDOW, "getX", MethodTypeDesc.of(CD_int));
+        code.iload(ix0Slot);
+        code.iload(scaleSlot);
+        code.imul();
+        code.iadd();
+        code.aload(winSlot);
+        code.invokevirtual(CD_WINDOW, "getY", MethodTypeDesc.of(CD_int));
+        code.iload(iy0Slot);
+        code.iload(scaleSlot);
+        code.imul();
+        code.iadd();
+        code.iload(drawWSlot);
+        code.iload(scaleSlot);
+        code.imul();
+        code.iload(drawHSlot);
+        code.iload(scaleSlot);
+        code.imul();
+        code.invokestatic(CD_OVERLAY, "publishCanvasRect",
+                MethodTypeDesc.of(CD_void, CD_boolean, CD_int, CD_int, CD_int, CD_int));
+        code.goto_(ret);
+
+        code.labelBinding(normalDraw);
         Label needUpload = code.newLabel();
         Label textureReady = code.newLabel();
 
@@ -1184,47 +1263,6 @@ public final class PaintZoomCore {
         code.invokestatic(CD_OVERLAY, "markUploaded", MethodTypeDesc.of(CD_void, CD_int, CD_Object));
 
         code.labelBinding(textureReady);
-        // Project (0f, 0f) and (32f, 32f)
-        emitProject(code, m, 0f, 0f, tlSlot);
-        code.aload(tlSlot);
-        code.ifnull(ret);
-
-        emitProject(code, m, 32f, 32f, brSlot);
-        code.aload(brSlot);
-        code.ifnull(ret);
-
-        emitAxisBounds(code, m, tlSlot, brSlot, "x", x0Slot, x1Slot);
-        emitAxisBounds(code, m, tlSlot, brSlot, "y", y0Slot, y1Slot);
-
-        code.dload(x0Slot);
-        code.invokestatic(CD_MATH, "round", MethodTypeDesc.of(CD_long, CD_double));
-        code.l2i();
-        code.istore(ix0Slot);
-
-        code.dload(y0Slot);
-        code.invokestatic(CD_MATH, "round", MethodTypeDesc.of(CD_long, CD_double));
-        code.l2i();
-        code.istore(iy0Slot);
-
-        code.dload(x1Slot);
-        code.invokestatic(CD_MATH, "round", MethodTypeDesc.of(CD_long, CD_double));
-        code.l2i();
-        code.iload(ix0Slot);
-        code.isub();
-        code.istore(drawWSlot);
-
-        code.dload(y1Slot);
-        code.invokestatic(CD_MATH, "round", MethodTypeDesc.of(CD_long, CD_double));
-        code.l2i();
-        code.iload(iy0Slot);
-        code.isub();
-        code.istore(drawHSlot);
-
-        code.iload(drawWSlot);
-        code.ifle(ret);
-        code.iload(drawHSlot);
-        code.ifle(ret);
-
         // gui.blit(RenderPipelines.GUI_TEXTURED, (Identifier) PaintZoomOverlay.getTextureId(),
         //          ix0, iy0, 0f, 0f, drawW, drawH, ow, oh, ow, oh, PaintZoomOverlay.getTintArgb());
         code.aload(1);

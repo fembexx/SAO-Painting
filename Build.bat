@@ -11,7 +11,7 @@ if errorlevel 1 (
   exit /b 1
 )
 
-javac -encoding UTF-8 --release 25 -d "build\classes" "src\paintzoom\PaintZoomHook.java" "src\paintzoom\PaintZoomOverlay.java" "src\paintzoom\PaintZoomPan.java" "src\paintzoom\PaintZoomMapper.java" "src\paintzoom\PaintZoomCore.java" "src\paintzoom\PaintZoomAgent.java" "src\paintzoom\Main.java"
+javac -encoding UTF-8 --release 25 -d "build\classes" "src\paintzoom\PaintZoomHook.java" "src\paintzoom\PaintZoomOverlay.java" "src\paintzoom\PaintZoomPan.java" "src\paintzoom\PaintZoomMapper.java" "src\paintzoom\PaintZoomCore.java" "src\paintzoom\PaintZoomAgent.java" "src\paintzoom\StreamProofOverlay.java" "src\paintzoom\SaoUi.java" "src\paintzoom\Main.java"
 if errorlevel 1 (
   echo COMPILE FAILED.
   exit /b 1

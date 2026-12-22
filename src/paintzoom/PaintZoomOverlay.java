@@ -1,5 +1,9 @@
 package paintzoom;
 
+import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.MappedByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -17,6 +21,9 @@ public final class PaintZoomOverlay {
     private static final Path CONFIG_FILE = Path.of(System.getProperty("java.io.tmpdir"), "paintzoom-overlay-cfg.txt");
     private static final Path PROGRESS_FILE = Path.of(System.getProperty("java.io.tmpdir"), "paintzoom-progress.txt");
     private static final Path PROGRESS_TMP_FILE = Path.of(System.getProperty("java.io.tmpdir"), "paintzoom-progress.txt.tmp");
+    private static final Path RECT_FILE = Path.of(System.getProperty("java.io.tmpdir"), "paintzoom-rect.bin");
+    private static final Path RENDER_FILE = Path.of(System.getProperty("java.io.tmpdir"), "paintzoom-render.bin");
+    private static final Path RENDER_TMP_FILE = Path.of(System.getProperty("java.io.tmpdir"), "paintzoom-render.bin.tmp");
 
     private static volatile boolean watcherStarted = false;
     private static volatile long lastJsonMtime = -1L;
@@ -26,6 +33,7 @@ public final class PaintZoomOverlay {
     private static volatile boolean hideEasel = true;
     private static volatile boolean lastEaselHidden = false;
     private static volatile boolean colorCheck = false;
+    private static volatile boolean streamProof = false;
     private static volatile boolean filterNone = false;
     private static volatile String lastFilterSpec = "all";
     private static volatile int tintArgb = (Math.round(45 * 255.0f / 100.0f) << 24) | 0x00FFFFFF;
@@ -43,6 +51,15 @@ public final class PaintZoomOverlay {
     private static int lastProgressPixelVersion = -1;
     private static volatile String pendingProgressText = null;
     private static volatile boolean progressWriterRunning = false;
+
+    private static volatile MappedByteBuffer rectBuffer = null;
+    private static final Object RECT_LOCK = new Object();
+    private static volatile int lastWrittenRenderVersion = -1;
+    private static volatile int[] pendingRenderPixels = null;
+    private static volatile int pendingRenderW = 0;
+    private static volatile int pendingRenderH = 0;
+    private static volatile int pendingRenderVersion = -1;
+    private static volatile boolean renderWriterRunning = false;
 
     private static volatile int uploadedVersion = -1;
     private static volatile Object textureId = null;
@@ -86,6 +103,106 @@ public final class PaintZoomOverlay {
     public static boolean isHideEasel() {
         ensureWatcher();
         return hideEasel;
+    }
+
+    public static boolean isStreamProof() {
+        ensureWatcher();
+        return streamProof;
+    }
+
+    public static void publishCanvasRect(boolean active, int sx, int sy, int sw, int sh) {
+        try {
+            MappedByteBuffer buf = rectBuffer;
+            if (buf == null) {
+                synchronized (RECT_LOCK) {
+                    buf = rectBuffer;
+                    if (buf == null) {
+                        try (RandomAccessFile raf = new RandomAccessFile(RECT_FILE.toFile(), "rw")) {
+                            raf.setLength(32L);
+                            FileChannel ch = raf.getChannel();
+                            buf = ch.map(FileChannel.MapMode.READ_WRITE, 0L, 32L);
+                            rectBuffer = buf;
+                        }
+                    }
+                }
+            }
+            synchronized (RECT_LOCK) {
+                buf.putLong(0, System.currentTimeMillis());
+                buf.putInt(8, active ? 1 : 0);
+                buf.putInt(12, sx);
+                buf.putInt(16, sy);
+                buf.putInt(20, sw);
+                buf.putInt(24, sh);
+                buf.putInt(28, renderVersion);
+            }
+            if (active && streamProof && renderVersion != lastWrittenRenderVersion) {
+                scheduleRenderWriteIfNeeded();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void scheduleRenderWriteIfNeeded() {
+        int ver = renderVersion;
+        if (ver == lastWrittenRenderVersion) {
+            return;
+        }
+        int[] data = getRenderPixels();
+        int w = width;
+        int hh = height;
+        if (data == null || w <= 0 || hh <= 0 || data.length < w * hh) {
+            return;
+        }
+        int[] copy = data.clone();
+        synchronized (PaintZoomOverlay.class) {
+            pendingRenderPixels = copy;
+            pendingRenderW = w;
+            pendingRenderH = hh;
+            pendingRenderVersion = ver;
+            lastWrittenRenderVersion = ver;
+            if (renderWriterRunning) {
+                return;
+            }
+            renderWriterRunning = true;
+        }
+        Thread t = new Thread(() -> {
+            while (true) {
+                int[] px;
+                int rw;
+                int rh;
+                int rver;
+                synchronized (PaintZoomOverlay.class) {
+                    px = pendingRenderPixels;
+                    if (px == null) {
+                        renderWriterRunning = false;
+                        return;
+                    }
+                    rw = pendingRenderW;
+                    rh = pendingRenderH;
+                    rver = pendingRenderVersion;
+                    pendingRenderPixels = null;
+                }
+                try {
+                    int count = rw * rh;
+                    ByteBuffer bb = ByteBuffer.allocate(12 + count * 4);
+                    bb.putInt(rw);
+                    bb.putInt(rh);
+                    bb.putInt(rver);
+                    bb.asIntBuffer().put(px, 0, count);
+                    Files.write(RENDER_TMP_FILE, bb.array());
+                    try {
+                        Files.move(RENDER_TMP_FILE, RENDER_FILE,
+                                StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                    } catch (Exception fallback) {
+                        Files.move(RENDER_TMP_FILE, RENDER_FILE, StandardCopyOption.REPLACE_EXISTING);
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }, "PaintZoom-RenderWriter");
+        t.setDaemon(true);
+        t.setPriority(Thread.MIN_PRIORITY);
+        t.start();
     }
 
     public static boolean consumeEaselHideChanged(boolean hiddenNow) {
@@ -165,6 +282,9 @@ public final class PaintZoomOverlay {
                 checkedPixels = null;
                 lastCheckedPixelVersion = pVer;
                 renderVersion++;
+                if (streamProof) {
+                    scheduleRenderWriteIfNeeded();
+                }
             }
             return renderVersion;
         }
@@ -174,6 +294,9 @@ public final class PaintZoomOverlay {
                 && h == lastCanvasHash
                 && checkedPixels != null
                 && checkedPixels.length == base.length) {
+            if (streamProof && renderVersion != lastWrittenRenderVersion) {
+                scheduleRenderWriteIfNeeded();
+            }
             return renderVersion;
         }
 
@@ -223,6 +346,9 @@ public final class PaintZoomOverlay {
         lastCheckedPixelVersion = pVer;
         lastColorCheckMode = true;
         renderVersion++;
+        if (streamProof) {
+            scheduleRenderWriteIfNeeded();
+        }
         return renderVersion;
     }
 
@@ -384,9 +510,13 @@ public final class PaintZoomOverlay {
         checkedPixels = null;
         lastProgressHash = 0;
         lastProgressPixelVersion = -1;
+        lastWrittenRenderVersion = -1;
+        publishCanvasRect(false, 0, 0, 0, 0);
         try {
             Files.deleteIfExists(PROGRESS_TMP_FILE);
             Files.deleteIfExists(PROGRESS_FILE);
+            Files.deleteIfExists(RENDER_TMP_FILE);
+            Files.deleteIfExists(RENDER_FILE);
         } catch (Exception ignored) {
         }
     }
@@ -410,9 +540,13 @@ public final class PaintZoomOverlay {
                     }
                     lastProgressHash = 0;
                     lastProgressPixelVersion = -1;
+                    lastWrittenRenderVersion = -1;
+                    publishCanvasRect(false, 0, 0, 0, 0);
                     try {
                         Files.deleteIfExists(PROGRESS_TMP_FILE);
                         Files.deleteIfExists(PROGRESS_FILE);
+                        Files.deleteIfExists(RENDER_TMP_FILE);
+                        Files.deleteIfExists(RENDER_FILE);
                     } catch (Exception ignored) {
                     }
                 }
@@ -480,6 +614,12 @@ public final class PaintZoomOverlay {
                 hideEasel = Boolean.parseBoolean(line.substring(10).trim());
             } else if (line.startsWith("colorCheck=")) {
                 colorCheck = Boolean.parseBoolean(line.substring(11).trim());
+            } else if (line.startsWith("streamProof=")) {
+                boolean nextSp = Boolean.parseBoolean(line.substring(12).trim());
+                if (nextSp && !streamProof) {
+                    lastWrittenRenderVersion = -1;
+                }
+                streamProof = nextSp;
             } else if (line.startsWith("filter=")) {
                 String f = line.substring(7).trim();
                 nextFilter = f.isEmpty() ? "none" : f;
